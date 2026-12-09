@@ -14,8 +14,21 @@ internal static class Program {
     private static void Main(string[] args) {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        try { Application.Run(new EnhancementForm(args)); }
-        catch (Exception e) { MessageBox.Show(e.Message, "Lucanet Client Enhancement", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        if (args.Length == 2 && args[0] == "--apply-update") {
+            Environment.ExitCode = InPlaceUpdateInstaller.Run(args[1]); return;
+        }
+        if (args.Length == 2 && args[0] == "--recover-update") {
+            Environment.ExitCode = InPlaceUpdateInstaller.RunRecovery(args[1]); return;
+        }
+        try {
+            using (var startup = UpdateStartupSession.Connect()) {
+                if (startup == null && InPlaceUpdateInstaller.RecoverBeforeStartup(args)) return;
+                using (var form = new EnhancementForm(args)) { form.UpdateSession = startup; Application.Run(form); }
+            }
+        } catch (Exception e) {
+            Environment.ExitCode = 1;
+            MessageBox.Show(e.Message, "Lucanet Client Enhancement", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 }
 
@@ -44,6 +57,7 @@ internal sealed partial class EnhancementForm : Form {
     private string lastCheckedRoot = "";
     private bool foregroundBusy, refreshInProgress, deploymentInProgress, relaunching, closing, allowRelaunchClose;
     private int requestGeneration;
+    internal UpdateStartupSession UpdateSession { get; set; }
 
     internal EnhancementForm(string[] args) : this(args,
         new PowerShellEnhancementService(AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)),
@@ -51,10 +65,11 @@ internal sealed partial class EnhancementForm : Form {
 
     // 注入后台与重启操作用于隔离测试，不提供对外的 Java 自定义代码入口。
     internal EnhancementForm(string[] args, IEnhancementService service, GuiSettingsStore settingsStore,
-        Func<string, Task<bool>> elevatedLauncher, Action<string, MessageBoxIcon> notify, bool autoDiscover, IUpdateService updates = null) {
+        Func<string, Task<bool>> elevatedLauncher, Action<string, MessageBoxIcon> notify, bool autoDiscover, IUpdateService updates = null, IUpdateInstaller installer = null) {
         this.service = service; this.settingsStore = settingsStore; this.elevatedLauncher = elevatedLauncher;
         this.notify = notify; this.autoDiscover = autoDiscover;
         updateService = updates ?? new GitHubUpdateService();
+        updateInstaller = installer ?? new InPlaceUpdateInstaller();
         preferences = settingsStore.Load();
         initialRoot = args.Length >= 2 && args[0] == "--directory" ? args[1] : "";
         SuspendLayout(); AutoScaleDimensions = new SizeF(96F, 96F); AutoScaleMode = AutoScaleMode.Dpi;
@@ -65,7 +80,19 @@ internal sealed partial class EnhancementForm : Form {
         BackColor = Color.FromArgb(246, 248, 250); ForeColor = Ink;
         Font = new Font("Microsoft YaHei UI", 9F);
         BuildView(); ResumeLayout(true);
-        Shown += async delegate { if (this.autoDiscover) { await DiscoverAsync(); if (preferences.AutoCheckUpdates && !closing) await CheckForUpdatesAsync(false); } };
+        Shown += async delegate {
+            bool updated = UpdateSession != null && args.Contains("--updated");
+            if (UpdateSession != null) {
+                updateInstalling = true; poll.Stop(); Enabled = false;
+                try { await UpdateSession.ConfirmReadyAsync(); }
+                catch { allowRelaunchClose = true; Close(); return; }
+                finally { updateInstalling = false; }
+                if (closing) return;
+                Enabled = true;
+            }
+            if (updated) await CompleteUpdateAsync();
+            if (this.autoDiscover) { await DiscoverAsync(); if (!updated && preferences.AutoCheckUpdates && !closing) await CheckForUpdatesAsync(false); }
+        };
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
             // 只阻止正在写安装配置时关闭。只读刷新和已确认的管理员交接绝不阻止旧窗口关闭。
             if ((deploymentInProgress || updateInstalling) && !allowRelaunchClose) { e.Cancel = true; return; }
@@ -190,7 +217,7 @@ internal sealed partial class EnhancementForm : Form {
 
     private void UpdateButtons() {
         if (directories == null || installButton == null) return;
-        bool available = !foregroundBusy && !relaunching && !updateInstalling && !closing;
+        bool available = !foregroundBusy && !relaunching && !updateDownloading && !updateInstalling && !closing;
         directories.Enabled = available; browseButton.Enabled = available; discoverButton.Enabled = available; checkButton.Enabled = available;
         autoRefresh.Enabled = available; refreshSeconds.Enabled = available && autoRefresh.Checked;
         bool canModify = status != null && GuiData.BoolOf(status, "CanModify");

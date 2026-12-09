@@ -18,6 +18,8 @@ final class JavaGenerationDialog {
 
     private static final class Wizard {
         final JDialog dialog;
+        final JTextComponent editor;
+        final int initialFont;
         final Map<String,String> metadata;
         final String kind;
         final List<Map<String,String>> fields=new ArrayList<>(),parents=new ArrayList<>();
@@ -32,6 +34,7 @@ final class JavaGenerationDialog {
         int step;
 
         Wizard(JTextComponent editor,List<Map<String,String>> rows,int size,Consumer<Map<String,Object>> generate){
+            this.editor=editor;initialFont=size;
             this.generate=generate;metadata=rows.get(0);kind=metadata.get("name");
             Window owner=SwingUtilities.getWindowAncestor(editor);
             dialog=new JDialog(owner,dialogTitle(kind),Dialog.ModalityType.DOCUMENT_MODAL);
@@ -91,7 +94,8 @@ final class JavaGenerationDialog {
             page.add(body,BorderLayout.CENTER);back.setVisible(equality()||parentStep());back.setEnabled(step>0);
             next.setText(last()?(equality()?"Finish":"OK"):"Next");next.setName(last()?"customJavaGenerateMembers":"customJavaGenerationNext");
             progress.setText(equality()?"Step "+(step+1)+" of "+(step>=2&&referenceFields().isEmpty()?3:4):parentStep()?"Step "+(step+1)+" of 2":"");
-            font(dialog,content.getFont().getSize());fit(dialog);EventQueue.invokeLater(this::focusPage);
+            JavaEditorDialogs.fit(dialog,editor,null,JavaEditorDialogs.configuredFont(dialog,initialFont));
+            EventQueue.invokeLater(this::focusPage);
         }
         void focusPage(){if(!dialog.isShowing())return;if(equality()&&step==0)getClass.requestFocusInWindow();else if(parentStep()&&step==0)constructors.requestFocusInWindow();else (equality()&&step==2?hash:equality()&&step==3?nonNull:selected).list.requestFocusInWindow();}
         void advance(){
@@ -143,6 +147,5 @@ final class JavaGenerationDialog {
     private static ListCellRenderer<Object> renderer(boolean field){return new DefaultListCellRenderer(){@Override public Component getListCellRendererComponent(JList<?> list,Object value,int index,boolean selected,boolean focus){Map<?,?> row=(Map<?,?>)value;JLabel label=(JLabel)super.getListCellRendererComponent(list,row.get("label")+(Boolean.parseBoolean(String.valueOf(row.get("required")))?"  (required final)":""),index,selected,focus);label.setIcon(JavaCompletionIcons.forItem(Map.of("icon",field?"field":"constructor"),Math.max(16,list.getFont().getSize())));label.setBorder(BorderFactory.createEmptyBorder(6,field?24:8,6,12));return label;}};}
     private static JButton link(String text){JButton button=new JButton(text);button.setForeground(BLUE);button.setBorder(BorderFactory.createEmptyBorder(3,0,3,0));button.setContentAreaFilled(false);button.setFocusPainted(false);return button;}
     private static JButton button(String text,boolean primary){JButton button=new JButton(text){@Override protected void paintComponent(Graphics g){Graphics2D copy=(Graphics2D)g.create();copy.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON);copy.setColor(primary?BLUE:Color.WHITE);copy.fillRoundRect(0,0,getWidth()-1,getHeight()-1,8,8);copy.setColor(isFocusOwner()?BLUE:primary?BLUE:LINE);copy.drawRoundRect(0,0,getWidth()-1,getHeight()-1,8,8);copy.dispose();super.paintComponent(g);}};button.setUI(new javax.swing.plaf.basic.BasicButtonUI());button.setContentAreaFilled(false);button.setFocusPainted(false);button.setForeground(primary?Color.WHITE:TEXT);button.setBorder(BorderFactory.createEmptyBorder(7,20,7,20));return button;}
-    static void fit(JDialog dialog){dialog.pack();GraphicsConfiguration gc=dialog.getOwner()==null?dialog.getGraphicsConfiguration():dialog.getOwner().getGraphicsConfiguration();if(gc!=null){Rectangle area=new Rectangle(gc.getBounds());Insets insets=Toolkit.getDefaultToolkit().getScreenInsets(gc);area.x+=insets.left;area.y+=insets.top;area.width-=insets.left+insets.right;area.height-=insets.top+insets.bottom;dialog.setSize(Math.min(dialog.getWidth(),area.width),Math.min(dialog.getHeight(),area.height));dialog.setLocationRelativeTo(dialog.getOwner());dialog.setLocation(Math.max(area.x,Math.min(dialog.getX(),area.x+area.width-dialog.getWidth())),Math.max(area.y,Math.min(dialog.getY(),area.y+area.height-dialog.getHeight())));}else dialog.setLocationRelativeTo(dialog.getOwner());}
     static void font(Component component,int size){int style="customJavaGenerationTitle".equals(component.getName())?Font.BOLD:Font.PLAIN;if(component.getFont()!=null&&(component.getFont().getSize()!=size||component.getFont().getStyle()!=style))component.setFont(component.getFont().deriveFont(style,(float)size));if(component instanceof Container)for(Component child:((Container)component).getComponents())font(child,size);}
 }

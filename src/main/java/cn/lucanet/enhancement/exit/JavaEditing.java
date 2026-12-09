@@ -1,11 +1,17 @@
 package cn.lucanet.enhancement.exit;
 
+import javax.swing.JTextArea;
 import javax.swing.text.*;
 import java.util.*;
 
 /** Local edits on the original document, grouped into the native RSyntax undo history. */
 final class JavaEditing {
     private JavaEditing(){}
+    private static final Set<String> KEYWORDS=Set.of("abstract","assert","boolean","break","byte","case","catch","char","class","const","continue","default","do","double","else","enum","extends","final","finally","float","for","goto","if","implements","import","instanceof","int","interface","long","native","new","package","private","protected","public","return","short","static","strictfp","super","switch","synchronized","this","throw","throws","transient","try","void","volatile","while","true","false","null","_");
+    static boolean validIdentifier(String name){
+        if(name.isEmpty()||KEYWORDS.contains(name)||!Character.isJavaIdentifierStart(name.codePointAt(0)))return false;
+        return name.codePoints().allMatch(Character::isJavaIdentifierPart);
+    }
     static void atomic(JTextComponent text,Runnable edit) {
         boolean grouped=false;
         try{JavaEditorContext.call(text,"beginAtomicEdit");grouped=true;}catch(Throwable ignored){}
@@ -13,6 +19,11 @@ final class JavaEditing {
     }
     static void replace(JTextComponent text,int start,int end,String value) {
         text.select(start,end);text.replaceSelection(value);
+    }
+    static void replaceLiteral(JTextComponent text,int start,int end,String value) {
+        // RTextArea.replaceSelection expands tabs when tab emulation is enabled.
+        if(text instanceof JTextArea)((JTextArea)text).replaceRange(value,start,end);
+        else replace(text,start,end,value);
     }
     static int lineStart(String text,int at){return text.lastIndexOf('\n',Math.max(-1,at-1))+1;}
     static int lineEnd(String text,int at){int p=text.indexOf('\n',at);return p<0?text.length():p>0&&text.charAt(p-1)=='\r'?p-1:p;}
@@ -171,11 +182,12 @@ final class JavaEditing {
         while(right<text.length()&&(text.charAt(right)==' '||text.charAt(right)=='\t'))right++;
         if(left==0||right==text.length()||text.charAt(left-1)!='{'||text.charAt(right)!='}')return false;
         String line=text.substring(lineStart(text,left-1),left-1),indent=line.substring(0,line.length()-line.stripLeading().length());
-        String unit="    ";
-        try{int width=((Number)JavaEditorContext.call(editor,"getTabSize")).intValue();if(width>0&&width<=16)unit=" ".repeat(width);}catch(Throwable unavailable){}
-        try{if(Boolean.FALSE.equals(JavaEditorContext.call(editor,"getTabsEmulated")))unit="\t";}catch(Throwable unavailable){if(indent.contains("\t"))unit="\t";}
-        String inside=newline(text)+indent+unit;
-        replace(editor,left,right,inside+newline(text)+indent);editor.setCaretPosition(left+inside.length());return true;
+        String lineBreak = separator(text, lineEnd(text, right));
+        String inside = lineBreak + indent + "\t";
+        String block = inside + lineBreak + indent;
+        replaceLiteral(editor,left,right,block);
+        editor.setCaretPosition(left + inside.length());
+        return true;
     }
 
     static final class CallInsertion {
@@ -183,7 +195,10 @@ final class JavaEditing {
         CallInsertion(String text,int end,int caret,boolean parameters){this.text=text;this.end=end;this.caret=caret;this.parameters=parameters;}
     }
     static CallInsertion callInsertion(String source,int end,String stem,boolean constructor,boolean parametersExpected){
-        CallInsertion plan=callInsertion(source,end,stem,constructor);
+        return callInsertion(source,end,stem,constructor,parametersExpected,false);
+    }
+    static CallInsertion callInsertion(String source,int end,String stem,boolean constructor,boolean parametersExpected,boolean diamond){
+        CallInsertion plan=callInsertionPlan(source,end,stem,constructor,diamond);
         if(parametersExpected||!plan.parameters)return plan;
         String completed=mask(plan.text+source.substring(plan.end));int depth=1;
         for(int at=plan.caret;at<completed.length();at++){
@@ -207,11 +222,17 @@ final class JavaEditing {
     }
     /** Reuses existing type arguments, trivia and call arguments without replacing the latter. */
     static CallInsertion callInsertion(String source,int end,String stem,boolean constructor){
+        return callInsertionPlan(source,end,stem,constructor,false);
+    }
+    private static CallInsertion callInsertionPlan(String source,int end,String stem,boolean constructor,boolean diamond){
         int next=triviaEnd(source,end),genericEnd=end;
+        boolean explicitTypeArguments=constructor&&next<source.length()&&source.charAt(next)=='<';
+        boolean arrayCreation=constructor&&next<source.length()&&source.charAt(next)=='[';
+        String callStem=diamond&&constructor&&!explicitTypeArguments&&!arrayCreation?stem+"<>":stem;
         if(constructor&&next<source.length()&&source.charAt(next)=='<'){
             String code=mask(source);int depth=0,close=-1;
             for(int i=next;i<code.length();i++){char c=code.charAt(i);if(c=='<')depth++;else if(c=='>'&&--depth==0){close=i+1;break;}else if(c==';'||c=='{'||c=='}')break;}
-            if(close<0)return new CallInsertion(stem,end,stem.length(),false);
+            if(close<0)return new CallInsertion(callStem,end,callStem.length(),false);
             genericEnd=close;next=triviaEnd(source,close);
         }
         if(constructor&&next<source.length()&&source.charAt(next)=='[')return new CallInsertion(stem,end,stem.length(),false);
@@ -219,12 +240,12 @@ final class JavaEditing {
             // Also close a lone '(' at a statement boundary; existing arguments stay untouched.
             int after=triviaEnd(source,next+1);
             if(after==source.length()||";}".indexOf(source.charAt(after))>=0){
-                String insertion=stem+source.substring(end,next+1)+")";
+                String insertion=callStem+source.substring(end,next+1)+")";
                 return new CallInsertion(insertion,next+1,insertion.length()-1,true);
             }
-            return new CallInsertion(stem,end,stem.length()+next-end+1,true);
+            return new CallInsertion(callStem,end,callStem.length()+next-end+1,true);
         }
-        String insertion=stem+source.substring(end,genericEnd)+"()";
+        String insertion=callStem+source.substring(end,genericEnd)+"()";
         return new CallInsertion(insertion,genericEnd,insertion.length()-1,true);
     }
     private static int triviaEnd(String text,int at){
@@ -256,16 +277,30 @@ final class JavaEditing {
         }
         return out.toString();
     }
+    /** One lexical pass for batch edits; avoids rescanning every line prefix. */
+    static boolean[] codePositions(String text){
+        boolean[] code=new boolean[text.length()+1];int state=0;
+        for(int i=0;i<text.length();i++){
+            code[i]=state==0;char c=text.charAt(i),n=i+1<text.length()?text.charAt(i+1):0;
+            if(state==0){if(c=='/'&&(n=='/'||n=='*')){state=n=='/'?1:2;i++;}else if(c=='"'&&text.startsWith("\"\"\"",i)){state=5;i+=2;}else if(c=='"'||c=='\'')state=c=='"'?3:4;}
+            else if(state==1&&c=='\n')state=0;
+            else if(state==2&&c=='*'&&n=='/'){state=0;i++;}
+            else if((state==3||state==4||state==5)&&c=='\\'&&i+1<text.length())i++;
+            else if(state==5&&text.startsWith("\"\"\"",i)){state=0;i+=2;}
+            else if(state==3&&c=='"'||state==4&&c=='\'')state=0;
+        }
+        code[text.length()]=state==0;return code;
+    }
     /** Indentation only: never rewrites tokens, literals, text blocks or line endings. */
     static void indent(JTextComponent editor) {
-        String text=editor.getText(),masked=mask(text);int[] range=editor.getSelectionStart()==editor.getSelectionEnd()?new int[]{0,text.length()}:lines(editor);
+        String text=editor.getText(),masked=mask(text);boolean[] code=codePositions(text);int[] range=editor.getSelectionStart()==editor.getSelectionEnd()?new int[]{0,text.length()}:lines(editor);
         int depth=0;
         for(int i=0;i<range[0];i++){if(masked.charAt(i)=='{')depth++;if(masked.charAt(i)=='}')depth=Math.max(0,depth-1);}
         StringBuilder result=new StringBuilder();int start=range[0];
         while(start<range[1]) {
             int end=Math.min(range[1],lineEnd(text,start));String line=text.substring(start,end),tokens=masked.substring(start,end).stripLeading();
             int leading=line.length()-line.stripLeading().length();
-            boolean literal=!codeAt(text,start+leading) && !line.stripLeading().startsWith("//") && !line.stripLeading().startsWith("/*");
+            boolean literal=!code[start+leading] && !line.stripLeading().startsWith("//") && !line.stripLeading().startsWith("/*");
             if(literal)result.append(line);else result.append("    ".repeat(Math.max(0,depth-(tokens.startsWith("}")?1:0)))).append(line.stripLeading());
             for(char c:tokens.toCharArray()){if(c=='{')depth++;if(c=='}')depth=Math.max(0,depth-1);}
             int next=Math.min(range[1],afterSeparator(text,end));

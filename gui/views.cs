@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -32,6 +32,7 @@ internal sealed partial class EnhancementForm {
     private ScriptFeatureSettings scriptPreferences;
     private bool restoringScriptSettings;
     private IUpdateService updateService;
+    private IUpdateInstaller updateInstaller;
     private ReleaseUpdate release;
     private bool updateChecking, updateDownloading, updateInstalling;
     private string downloadedDirectory;
@@ -230,7 +231,7 @@ internal sealed partial class EnhancementForm {
         hero.Controls.Add(heading, 1, 0); AddAutoRow(identityCard, hero); AddAutoRow(stack, identityCard);
 
         var updateCard = SettingsCard("applicationUpdateCard");
-        AddSectionHeading(updateCard, "版本与更新", "从 GitHub Releases 检查稳定版本，下载校验后可应用热更新。" );
+        AddSectionHeading(updateCard, "版本与更新", "从 GitHub Releases 下载最新稳定版本，校验后自动更新到当前插件目录并重启。" );
         checkUpdatesButton = MakeButton("检查更新", true, 112); checkUpdatesButton.Name = "checkUpdates";
         checkUpdatesButton.Click += async delegate { await CheckForUpdatesAsync(true); };
         updateStatus = SettingsLabel("尚未检查更新", 10, false, Muted, "updateStatus");
@@ -242,7 +243,7 @@ internal sealed partial class EnhancementForm {
         checkRow.Controls.Add(updateStatus, 0, 0); checkRow.Controls.Add(checkUpdatesButton, 1, 0); AddAutoRow(updateCard, checkRow);
         downloadUpdateButton = MakeButton("下载更新", false, 112); downloadUpdateButton.Name = "downloadUpdate";
         downloadUpdateButton.Click += async delegate { await DownloadUpdateAsync(); };
-        openUpdateButton = MakeButton("应用热更新", false, 126); openUpdateButton.Name = "openUpdate";
+        openUpdateButton = MakeButton("重试安装更新", false, 126); openUpdateButton.Name = "openUpdate";
         openUpdateButton.Click += async delegate { await OpenDownloadedVersionAsync(); };
         updateActionRow = ButtonRow(downloadUpdateButton, openUpdateButton); updateActionRow.Name = "updateActions";
         updateActionRow.Margin = new Padding(0, 0, 0, 12); AddAutoRow(updateCard, updateActionRow);
@@ -345,17 +346,17 @@ internal sealed partial class EnhancementForm {
         AddAutoRow(typesCard,SettingRow("启用自定义 Java 类型","默认关闭。切换后立即生效，已打开窗口中的草稿仍可保存。",customJavaTypes));
         AddAutoRow(stack,typesCard);
         var editorCard=SettingsCard("featureJavaEditorCard");
-        AddSectionHeading(editorCard,"Java 编码辅助","结合当前源代码与自定义 Class 补全代码、查看参数、自动导包及展开后缀模板。");
+        AddSectionHeading(editorCard,"Java 辅助编码","统一控制编辑快捷键、代码提示与补全、模板与后缀、导包与重构、Ctrl+滚轮缩放及 Ctrl+B 代码区全屏。");
         bool assist=true;
         try{assist=settingsStore.Features.LoadJavaEditorAssist();}catch(IOException){assist=false;}catch(UnauthorizedAccessException){assist=false;}
-        javaEditorAssist=new SettingToggle {Name="javaEditorAssist",Checked=assist,AccessibleName="Java 编码辅助",Anchor=AnchorStyles.Right};
+        javaEditorAssist=new SettingToggle {Name="javaEditorAssist",Checked=assist,AccessibleName="Java 辅助编码",Anchor=AnchorStyles.Right};
         javaEditorAssist.CheckedChanged+=delegate {
             if(restoringJavaEditorAssist)return;
             try{settingsStore.Features.SaveJavaEditorAssist(javaEditorAssist.Checked);}
             catch(Exception error){restoringJavaEditorAssist=true;javaEditorAssist.Checked=!javaEditorAssist.Checked;restoringJavaEditorAssist=false;
                 ShowMessage("编码辅助设置未保存，已恢复原设置："+error.Message,MessageBoxIcon.Warning);}
         };
-        AddAutoRow(editorCard,SettingRow("启用 Java 编码辅助","默认开启；已打开的编辑框约 250 毫秒内更新，关闭后恢复原编辑方式。",javaEditorAssist));
+        AddAutoRow(editorCard,SettingRow("启用 Java 辅助编码","默认开启；切换实时生效，通常约 250 毫秒，无需重开脚本。关闭后收起辅助窗口并恢复原生按键、字号和布局，保留草稿与撤销。",javaEditorAssist));
         AddAutoRow(editorCard,SettingsDivider());
         int lookupSize=FeatureSettingsStore.DefaultJavaFontSize;
         try{lookupSize=settingsStore.Features.LoadJavaCompletionFontSize();}catch(IOException){}catch(UnauthorizedAccessException){}
@@ -427,48 +428,54 @@ internal sealed partial class EnhancementForm {
     private string FormatLastCheck(){DateTimeOffset value;return DateTimeOffset.TryParse(preferences.LastUpdateCheck,out value)?value.LocalDateTime.ToString("yyyy-MM-dd HH:mm"):"尚未检查";}
     internal async Task CheckForUpdatesAsync(bool manual) {
         if(updateChecking||updateDownloading||updateInstalling||foregroundBusy||closing||relaunching)return;
-        updateChecking=true;downloadedDirectory=null;updateStatus.Text="正在检查 GitHub Releases…";updateStatus.ForeColor=Muted;UpdateUpdateButtons();
+        updateChecking=true;downloadedDirectory=null;release=null;tips.SetToolTip(updateStatus,"");updateStatus.Text="正在检查 GitHub Releases…";updateStatus.ForeColor=Muted;UpdateUpdateButtons();
         try{
             var result=await updateService.CheckAsync();if(closing)return;release=result;
             preferences.LastUpdateCheck=DateTimeOffset.Now.ToString("o");settingsStore.Save(preferences);lastUpdateLabel.Text=FormatLastCheck();
             switch(result.State){
-                case UpdateState.Available:updateStatus.Text="发现新版本 v"+result.Version+(result.CanDownload?"":" · 请查看发布页面");updateStatus.ForeColor=Purple;break;
+                case UpdateState.Available:
+                    updateStatus.Text="发现新版本 v"+result.Version+(result.CanDownload?"":" · 无法自动更新\r\n"+(result.UnavailableReason??"请在发布页面确认完整运行包和校验摘要。"));
+                    updateStatus.ForeColor=result.CanDownload?Purple:Amber;break;
                 case UpdateState.Current:updateStatus.Text="已是最新稳定版本 · v"+result.Version;updateStatus.ForeColor=Green;break;
                 case UpdateState.Ahead:updateStatus.Text="本地 v"+AppInfo.Version+" 高于 GitHub v"+result.Version;updateStatus.ForeColor=Muted;break;
                 default:updateStatus.Text="仓库尚无稳定 Release";updateStatus.ForeColor=Muted;break;
             }
+            tips.SetToolTip(updateStatus,updateStatus.Text);
         }catch(Exception e){if(!closing){release=null;updateStatus.Text=e.Message;updateStatus.ForeColor=Amber;tips.SetToolTip(updateStatus,e.Message);}}
         finally{updateChecking=false;if(!closing)UpdateUpdateButtons();}
     }
-    private async Task DownloadUpdateAsync() {
+    internal async Task DownloadUpdateAsync() {
         if(release==null||!release.CanDownload||updateDownloading||foregroundBusy||updateInstalling||closing||relaunching)return;
-        updateDownloading=true;UpdateUpdateButtons();
+        updateDownloading=true;tips.SetToolTip(updateStatus,"");updateStatus.Text="正在下载更新…";updateStatus.ForeColor=Muted;UpdateButtons();
         try{
-            var progress=new Progress<int>(p=>{if(!closing)updateStatus.Text="正在下载更新… "+p+"%";});
+            var progress=new Progress<int>(p=>{if(!closing&&updateDownloading)updateStatus.Text="正在下载更新… "+p+"%";});
             downloadedDirectory=await updateService.DownloadAsync(release,progress);if(closing)return;
-            updateStatus.Text="更新已下载并通过 SHA-256 校验";updateStatus.ForeColor=Green;
+            updateDownloading=false;
+            await OpenDownloadedVersionAsync();
         }catch(Exception e){if(!closing){updateStatus.Text=e.Message;updateStatus.ForeColor=Amber;tips.SetToolTip(updateStatus,e.Message);}}
-        finally{updateDownloading=false;if(!closing)UpdateUpdateButtons();}
+        finally{updateDownloading=false;if(!closing)UpdateButtons();}
     }
     private async Task OpenDownloadedVersionAsync() {
-        if(String.IsNullOrEmpty(downloadedDirectory)||closing||foregroundBusy)return;
-        if(MessageBox.Show(this,"将应用已校验的新版本，并切换到新版管理界面。已安装支持热更新的兼容客户端可保持登录；不兼容时会提示正常关闭后安装。", "应用热更新",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return;
+        if(String.IsNullOrEmpty(downloadedDirectory)||closing||foregroundBusy||updateInstalling||updateDownloading||relaunching)return;
         updateInstalling=true;requestGeneration++;poll.Stop();UpdateButtons();
         try{
-            string candidateVersion = FileVersionInfo.GetVersionInfo(Path.Combine(downloadedDirectory,"enhancement.exe")).ProductVersion;
-            if (GitHubUpdateService.ParseVersion(candidateVersion) != GitHubUpdateService.ParseVersion(release.Version))
-                throw new InvalidDataException("更新包内的软件版本与发布版本不一致，已停止更新。");
-            // 使用下载包自己的后台服务，更新已安装 Agent 及当前 JVM 后才交接 GUI。
-            // 没有选中安装目录时只切换 GUI；不会猜测并修改其他安装。
-            if (!String.IsNullOrWhiteSpace(directories.Text)) {
-                var nextService = new PowerShellEnhancementService(downloadedDirectory);
-                await nextService.InvokeAsync("update", directories.Text.Trim());
-            }
-            var process=Process.Start(new ProcessStartInfo(Path.Combine(downloadedDirectory,"enhancement.exe")){UseShellExecute=true,WorkingDirectory=downloadedDirectory,Arguments=String.IsNullOrWhiteSpace(directories.Text)?"":"--directory "+GuiData.Quote(directories.Text)});
-            bool ready=await Task.Run(delegate{using(process){if(process==null)return false;var watch=Stopwatch.StartNew();while(watch.ElapsedMilliseconds<15000){if(process.HasExited)return false;process.Refresh();if(process.MainWindowHandle!=IntPtr.Zero)return true;System.Threading.Thread.Sleep(100);}return false;}});
-            if(ready){allowRelaunchClose=true;Close();}else ShowMessage("新版本未能启动，当前窗口继续保留。",MessageBoxIcon.Warning);
-        }catch(Exception e){ShowMessage(e.Message,MessageBoxIcon.Error);}
+            tips.SetToolTip(updateStatus,"");updateStatus.Text="校验完成，正在准备更新到原插件目录…";updateStatus.ForeColor=Muted;
+            await updateInstaller.StartAsync(downloadedDirectory,release.Version,directories.Text.Trim());
+            allowRelaunchClose=true;Close();
+        }catch(Exception e){updateStatus.Text=e.Message;updateStatus.ForeColor=Amber;tips.SetToolTip(updateStatus,e.Message);}
         finally{updateInstalling=false;if(!closing){ConfigurePolling();UpdateButtons();}}
+    }
+    private async Task CompleteUpdateAsync() {
+        updateInstalling=true;poll.Stop();UpdateButtons();
+        tips.SetToolTip(updateStatus,"");updateStatus.Text="已更新至 v"+AppInfo.Version+" · 原插件目录";updateStatus.ForeColor=Green;
+        try {
+            // 管理器已在原目录更新成功；已启用的客户端增强继续复用原来的安装/热更新流程。
+            if (!String.IsNullOrWhiteSpace(initialRoot)) await service.InvokeAsync("update",initialRoot.Trim());
+        } catch(Exception e) {
+            updateStatus.Text="管理器已更新至 v"+AppInfo.Version+"；客户端增强待应用";updateStatus.ForeColor=Amber;
+            tips.SetToolTip(updateStatus,e.Message);
+            ShowMessage("插件文件已更新到原目录。客户端增强未能自动应用：\r\n"+e.Message+"\r\n请正常关闭 Lucanet 后，在工作区点击“安装”。",MessageBoxIcon.Warning);
+        } finally {updateInstalling=false;if(!closing){ConfigurePolling();UpdateButtons();}}
     }
     private void UpdateUpdateButtons(){
         if(checkUpdatesButton==null)return;bool available=!updateChecking&&!updateDownloading&&!updateInstalling&&!foregroundBusy&&!relaunching&&!closing;

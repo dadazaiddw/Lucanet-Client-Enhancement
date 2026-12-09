@@ -32,14 +32,27 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
     private Map<?,?> lastCompanions;
     private List<String> lastPartKey;
     private int partFrom=-1,partTo=-1;
+    private final Map<Map<String,Object>,List<Map<String,String>>> replies=new LinkedHashMap<>();
+    private final Map<String,Analysis> analyses=new LinkedHashMap<>();
+    private final Map<String,String> sourceNames=new LinkedHashMap<>();
+
+    private static List<Map<String,String>> copy(List<Map<String,String>> rows){List<Map<String,String>> result=new ArrayList<>();for(Map<String,String> row:rows)result.add(new LinkedHashMap<>(row));return result;}
 
     @Override public synchronized List<Map<String,String>> apply(Map<String,Object> input) {
+        Map<String,Object> key=new HashMap<>(input);
+        List<Map<String,String>> hit=replies.get(key);if(hit!=null)return copy(hit);
+        List<Map<String,String>> rows=compute(input);
+        if(String.valueOf(input.getOrDefault("text","")).length()<250000){if(replies.size()>=12)replies.remove(replies.keySet().iterator().next());replies.put(key,copy(rows));}
+        return rows;
+    }
+    private List<Map<String,String>> compute(Map<String,Object> input) {
         if (compiler == null) throw new IllegalStateException("当前 Lucanet JDK 未提供 Java 编译器");
         try {
             configure((String) input.getOrDefault("classpath", ""),input.get("libraryRevision"));
             String operation = (String) input.getOrDefault("operation", "complete");
             Map<?,?> companions=input.get("sources") instanceof Map?(Map<?,?>)input.get("sources"):Map.of();
             if(!companions.equals(lastCompanions)){
+                analyses.clear();
                 companionSources=new LinkedHashMap<>();
                 for(Object candidate:companions.values())if(candidate instanceof String){
                     String source=(String)candidate;
@@ -51,22 +64,66 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             if (operation.equals("index")) { index(); return Collections.emptyList(); }
             String text = (String) input.getOrDefault("text", "");
             int caret = Math.max(0,Math.min(text.length(), (Integer) input.getOrDefault("caret", text.length())));
-            int start = caret;
-            while (start > 0 && Character.isJavaIdentifierPart(text.charAt(start - 1))) start--;
-            int end = caret;
-            while (end < text.length() && Character.isJavaIdentifierPart(text.charAt(end))) end++;
-            String prefix = text.substring(start, caret);
-            boolean member = start > 0 && text.charAt(start - 1) == '.';
-            Matcher construction=Pattern.compile("(?s).*\\bnew\\s+(?:<[^;{}]+>\\s*)?((?:[\\p{javaJavaIdentifierPart}]+\\s*\\.\\s*)*)$").matcher(mask(text.substring(0,start)));
-            boolean constructor=construction.matches();String constructorQualifier=constructor?construction.group(1).replaceAll("\\s+",""):"";
-            boolean methodReference=mask(text.substring(0,start)).stripTrailing().endsWith("::");
-            boolean quickFix=operation.equals("quickFix");
-            boolean imports = operation.equals("import")||quickFix;
-            Map<String,Map<String,String>> result = new LinkedHashMap<>();
             String[] embedded = embed(input, text);
             int base = Integer.parseInt(embedded[1]);
+            if(operation.equals("expandTemplate")){
+                Analysis context=analyze(embedded[0],true);
+                TreePath location=JavaGeneratedNames.at(context.unit,context.trees,base+(int)input.get("replaceStart"));
+                JavaGeneratedNames names=new JavaGeneratedNames(context.unit,context.trees,context.elements,location);
+                boolean nativeImports=Boolean.TRUE.equals(input.get("nativeImports"));
+                String template=(String)input.get("templateBody");Set<String> imports=new TreeSet<>();
+                Map<String,String> row=new LinkedHashMap<>();
+                row.put("insert",new JavaGeneratedNames(names).shortenFragment(template,nativeImports||Boolean.TRUE.equals(input.get("compilationUnit")),imports));
+                if(!imports.isEmpty()){
+                    row.put("imports",String.join("\n",imports));
+                    if(nativeImports)row.put("fallback.insert",names.shortenFragment(template,false,new HashSet<>()));
+                }
+                return List.of(row);
+            }
+            if(operation.startsWith("ide:")){
+                DiagnosticCollector<JavaFileObject> collector=new DiagnosticCollector<>();Analysis semantic=analyze(embedded[0],true,collector,true);
+                String command=operation.substring(4);
+                if(command.equals("check")){
+                    long count=collector.getDiagnostics().stream().filter(d->d.getKind()==Diagnostic.Kind.ERROR).count();
+                    return List.of(Map.of("kind","info","label",count==0?"当前代码与脚本依赖的编译检查通过":"发现 "+count+" 个编译错误；按 F2 / Shift+F2 定位。此检查不执行脚本。"));
+                }
+                if(command.equals("nextError")||command.equals("previousError")){
+                    List<Map<String,String>> rows=new ArrayList<>();for(Diagnostic<? extends JavaFileObject> d:collector.getDiagnostics())if(d.getKind()==Diagnostic.Kind.ERROR&&d.getPosition()>=base&&d.getPosition()<=base+text.length()&&(d.getSource()==null||d.getSource().toUri().equals(semantic.unit.getSourceFile().toUri())))rows.add(new LinkedHashMap<>(Map.of("kind","navigation","label",d.getMessage(Locale.getDefault()),"start",String.valueOf(d.getPosition()-base),"end",String.valueOf(Math.min(text.length(),Math.max(d.getPosition()+1,d.getEndPosition())-base)))));
+                    rows.sort(Comparator.comparingInt(r->Integer.parseInt(r.get("start"))));if(rows.isEmpty())return rows;Map<String,String> pick=command.equals("nextError")?rows.get(0):rows.get(rows.size()-1);
+                    if(command.equals("nextError")){for(Map<String,String> row:rows)if(Integer.parseInt(row.get("start"))>caret){pick=row;break;}}else for(Map<String,String> row:rows)if(Integer.parseInt(row.get("start"))<caret)pick=row;
+                    return List.of(pick);
+                }
+                try{
+                    List<Map<String,String>> rows=new JavaSemanticCommands(semantic.unit,semantic.trees,semantic.elements,semantic.types,embedded[0],base,input).apply(command);
+                    if(!rows.isEmpty()&&rows.get(0).containsKey("edit")&&!command.startsWith("move")&&!command.equals("unwrap")){
+                        URI target=command.equals("extractMethod")?semantic.unit.getSourceFile().toUri():null;
+                        if(countErrors(collector,target)>0)return List.of(Map.of("kind","info","label","当前源码有编译错误；请先修正后重构，避免错误符号绑定"));
+                        StringBuilder changed=new StringBuilder(embedded[0]);List<Map<String,String>> ordered=new ArrayList<>(rows);ordered.sort(Comparator.comparingInt((Map<String,String> row)->Integer.parseInt(row.get("start"))).reversed());
+                        Map<String,String> first=rows.get(0);
+                        if(first.containsKey("nativeMethod"))changed.insert(Integer.parseInt(first.get("memberOffset")),first.get("memberSource"));
+                        for(Map<String,String> row:ordered)changed.replace(base+Integer.parseInt(row.get("start")),base+Integer.parseInt(row.get("end")),row.get("insert"));
+                        DiagnosticCollector<JavaFileObject> after=new DiagnosticCollector<>();analyze(changed.toString(),true,after,true);
+                        if(countErrors(after,target)>0)return List.of(Map.of("kind","info","label","重构会引入编译错误，源码保持原样；请修正上下文后重试"));
+                    }
+                    return rows;
+                }catch(IllegalArgumentException unsupported){return List.of(Map.of("kind","info","label",unsupported.getMessage()));}
+            }
             if(operation.equals("parameters"))return parameters(text,caret,embedded);
             if(operation.equals("organize"))return organize(input,embedded[0]);
+            int start = caret;
+            while (start > 0 && Character.isJavaIdentifierPart(text.charAt(start - 1))) start--;
+            if(start==caret&&caret>=2&&text.substring(caret-2,caret).equals(".!"))start--;
+            int end = caret;
+            while (end < text.length() && Character.isJavaIdentifierPart(text.charAt(end))) end++;
+            boolean quickFix = operation.equals("quickFix");
+            boolean imports = operation.equals("import") || quickFix;
+            String prefix = text.substring(start, imports ? end : caret);
+            boolean member = start > 0 && text.charAt(start - 1) == '.';
+            String lexicalPrefix=mask(text.substring(0,start));
+            Matcher construction=Pattern.compile("(?s).*\\bnew\\s+(?:<[^;{}]+>\\s*)?((?:[\\p{javaJavaIdentifierPart}]+\\s*\\.\\s*)*)$").matcher(lexicalPrefix);
+            boolean constructor=construction.matches();String constructorQualifier=constructor?construction.group(1).replaceAll("\\s+",""):"";
+            boolean methodReference=lexicalPrefix.stripTrailing().endsWith("::");
+            Map<String,Map<String,String>> result = new LinkedHashMap<>();
             if(operation.equals("complete")){
                 Matcher annotation=ANNOTATION_NAME.matcher(mask(text.substring(0,caret)));
                 if(annotation.find())return annotations(input,caret,start,end,prefix,annotation.group(1).replaceAll("\\s+",""),embedded);
@@ -111,7 +168,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                         Element owner = analysis.trees.getElement(receiver);
                         boolean staticOnly = owner instanceof TypeElement;
                         addMembers(result, analysis, scope, type, staticOnly, prefix);
-                        addPostfix(result,analysis,scope,receiver,text,base,start,end,prefix,staticOnly,Boolean.TRUE.equals(input.get("compilationUnit")));
+                        addPostfix(result,analysis,scope,receiver,text,base,start,end,prefix,staticOnly,Boolean.TRUE.equals(input.get("compilationUnit")),Boolean.TRUE.equals(input.get("nativeImports")),source.length()-embedded[0].length());
                         if (type != null && type.getKind() == TypeKind.ARRAY)
                             add(result, "length", "length : int", "length", "", "field", 6);
                     } else if(scope!=null) {
@@ -150,14 +207,19 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                         if (type==null||!publicType(type) && !(customNames.contains(qualified)&&packageName(qualified).equals(currentPackage))) continue;
                         String name=simpleName(qualified);
                         Map<String,String> value=add(result,name,name+" — "+qualified,name,constructorQualifier.isEmpty()?qualified:"",type!=null&&type.getKind().isInterface()?"interface":"class",name.length());
+                        if (imports) {
+                            value.put("replaceStart", String.valueOf(start));
+                            value.put("replaceEnd", String.valueOf(end));
+                        }
                         value.put("rank",String.valueOf(classRank(qualified,types.unit)));value.put("detail",packageName(qualified));
                         typeParameters(value,type);
+                        rankCandidateType(value,types,type.asType());
                         iconMetadata(value,types,type);
                         if(customNames.contains(qualified))value.put("origin","当前脚本 Class");
                         if (++count >= 100) break;
                 }
             }
-            if(!member && !imports)for(String keyword:("abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for if implements import instanceof int interface long native new null package private protected public return short static strictfp super switch synchronized this throw throws transient true false try void volatile while var").split(" "))
+            if(!member && !imports)for(String keyword:("abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for if implements import instanceof int interface long native new null package private protected public return short static strictfp super switch synchronized this throw throws transient true false try void volatile while var"+(Runtime.version().feature()>=17?" record sealed permits non-sealed yield":"")).split(" "))
                 if(matches(keyword,prefix))add(result,keyword,keyword+" — Java",keyword,"","keyword",keyword.length());
             List<Map<String,String>> values = new ArrayList<>(result.values());
             Set<String> parameterizedMethods=new HashSet<>();
@@ -166,6 +228,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             for(Map<String,String> value:values){
                 if(constructor&&!imports&&(value.get("kind").equals("class")||value.get("kind").equals("interface"))){
                     value.put("call","constructor");value.put("insert",value.get("name")+"()");value.put("caret",String.valueOf(value.get("name").length()+1));
+                    if(value.containsKey("typeParameters"))value.put("diamond","true");
                 }else if(value.get("kind").equals("method")){
                     if(methodReference){value.put("insert",value.get("name"));value.put("caret",String.valueOf(value.get("name").length()));}
                     else {
@@ -176,11 +239,19 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                 }
             }
             values.removeIf(value -> !matches(value.get("name"), prefix));
-            values.sort(Comparator.comparingInt((Map<String,String> value) -> matchRank(value.get("name"),prefix))
+            if(operation.equals("smart")&&values.stream().anyMatch(value->value.containsKey("typeRank")))values.removeIf(value->!"0".equals(value.get("typeRank")));
+            Comparator<Map<String,String>> ordering=Comparator.comparingInt((Map<String,String> value) -> matchRank(value.get("name"),prefix))
                     .thenComparingInt(value->Integer.parseInt(value.getOrDefault("typeRank","1")))
                     .thenComparingInt(value->Integer.parseInt(value.getOrDefault("rank","50")))
                     .thenComparing(value -> value.get("name"), String.CASE_INSENSITIVE_ORDER)
-                    .thenComparing(value -> value.get("label")));
+                    .thenComparing(value -> value.get("label"));
+            if(attributed!=null&&attributed.expected!=null&&attributed.expected.getKind()!=TypeKind.ERROR)
+                ordering=Comparator.comparingInt((Map<String,String> value)->Integer.parseInt(value.getOrDefault("typeRank","1")))
+                        .thenComparingInt(value->matchRank(value.get("name"),prefix))
+                        .thenComparingInt(value->Integer.parseInt(value.getOrDefault("rank","50")))
+                        .thenComparing(value->value.get("name"),String.CASE_INSENSITIVE_ORDER)
+                        .thenComparing(value->value.get("label"));
+            values.sort(ordering);
             values.addAll(0,fixes);
             if(Boolean.TRUE.equals(input.get("compilationUnit"))&&values.stream().anyMatch(row->!row.getOrDefault("import","").isEmpty())){
                 Analysis context=attributed!=null?attributed:analyze(embedded[0],true);
@@ -206,6 +277,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
         for (String path : next.split(Pattern.quote(File.pathSeparator))) if (!path.isEmpty() && Files.exists(Path.of(path))) paths.add(new File(path));
         files.setLocation(StandardLocation.CLASS_PATH, paths);
         classpath = next; libraryRevision=nextRevision; indexed = false; classes.clear();
+        analyses.clear();sourceNames.clear();replies.clear();
         annotationTypes.clear();annotationsIndexed=false;
     }
 
@@ -303,6 +375,11 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
     }
     private static void skipClassBytes(DataInputStream data,int count)throws IOException{if(data.skipBytes(count)!=count)throw new EOFException();}
 
+    private static long countErrors(DiagnosticCollector<JavaFileObject> collector,URI target){
+        return collector.getDiagnostics().stream().filter(d->d.getKind()==Diagnostic.Kind.ERROR
+                &&(target==null||d.getSource()==null||target.equals(d.getSource().toUri()))).count();
+    }
+
     /** Use the native class structure, replacing only the active member in the analysis copy. */
     private String[] embed(Map<String,Object> input, String text) throws IOException {
         if(Boolean.TRUE.equals(input.get("compilationUnit")))return new String[]{text,"0"};
@@ -317,7 +394,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                 lastPartKey=key;
             }
             if(partFrom>=0&&partTo>=partFrom)
-                return new String[]{source.substring(0,partFrom)+text+source.substring(partTo),String.valueOf(partFrom)};
+                  return new String[]{source.substring(0,partFrom)+text+"\n"+source.substring(partTo),String.valueOf(partFrom)};
         }
         if (Pattern.compile("(?m)^\\s*(?:public\\s+)?(?:class|interface|enum|record)\\s+").matcher(text).find())
             return new String[]{text,"0"};
@@ -335,7 +412,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             long[] range = {-1,-1};int[] best={-1};
             String enclosingName=simpleName(sourceName(source));
             String normalizedSignature=signature.replaceAll("\\s+","");
-            new TreePathScanner<Void,Void>() {
+            TreePathScanner<Void,Void> scanner=new TreePathScanner<Void,Void>() {
                 @Override public Void visitMethod(MethodTree node, Void unused) {
                     boolean constructor=node.getName().contentEquals("<init>") && enclosingName.equals(name);
                     if ((node.getName().contentEquals(name)||constructor) && node.getBody() != null) {
@@ -347,23 +424,32 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                         int score=normalizedSignature.contains(key)?100:0;
                         if(!body.isEmpty()&&source.substring((int)from,(int)to).contains(body))score+=50;
                         if(score>best[0]){range[0]=from;range[1]=to;best[0]=score;}
+                        else if(score==best[0]){range[0]=-1;range[1]=-1;}
                     }
                     return null; // Never confuse a nested/local class's method with the active member.
                 }
                 @Override public Void visitVariable(VariableTree node, Void unused) {
-                    if (node.getName().contentEquals(name) && node.getInitializer()!=null &&
+                    if (signature.isEmpty() && node.getName().contentEquals(name) && node.getInitializer()!=null &&
                             getCurrentPath().getParentPath().getLeaf() instanceof ClassTree) {
                         range[0]=original.trees.getSourcePositions().getStartPosition(original.unit,node.getInitializer());
                         range[1]=original.trees.getSourcePositions().getEndPosition(original.unit,node.getInitializer());
                     }
                     return super.visitVariable(node,unused);
                 }
-            }.scan(original.unit,null);
+            };
+            for(Tree type:original.unit.getTypeDecls())if(type instanceof ClassTree&&((ClassTree)type).getSimpleName().contentEquals(enclosingName)){
+                TreePath owner=new TreePath(new TreePath(original.unit),type);
+                for(Tree member:((ClassTree)type).getMembers())if(member instanceof MethodTree||member instanceof VariableTree)
+                    scanner.scan(new TreePath(owner,member),null);
+                break;
+            }
             partFrom=(int)range[0];partTo=(int)range[1];
     }
 
     private Analysis analyze(String source, boolean attribution) throws IOException {
-        return analyze(source,attribution,d->{},true);
+        if(attribution){Analysis hit=analyses.get(source);if(hit!=null)return hit;}
+        Analysis value=analyze(source,attribution,d->{},true);
+        if(attribution&&source.length()<250000){if(analyses.size()>=3)analyses.remove(analyses.keySet().iterator().next());analyses.put(source,value);}return value;
     }
     private Analysis analyze(String source,boolean attribution,DiagnosticListener<JavaFileObject> diagnostics,boolean includeCompanions)throws IOException {
         String currentName=sourceName(source);
@@ -380,6 +466,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
         };
     }
     private String sourceName(String source) throws IOException {
+        String cached=sourceNames.get(source);if(cached!=null)return cached;
         JavacTask task=(JavacTask)compiler.getTask(new StringWriter(),files,d->{},List.of("-proc:none","-Xlint:none"),null,
             List.of(sourceFile("__LucanetScript",source)));
         CompilationUnitTree unit=task.parse().iterator().next();
@@ -390,7 +477,8 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             if(type.getModifiers().getFlags().contains(Modifier.PUBLIC)){primary=type;break;}
         }
         String name=primary==null?"__LucanetScript":primary.getSimpleName().toString();
-        return unit.getPackageName()==null?name:unit.getPackageName()+"."+name;
+        String result=unit.getPackageName()==null?name:unit.getPackageName()+"."+name;
+        if(sourceNames.size()>=16)sourceNames.remove(sourceNames.keySet().iterator().next());sourceNames.put(source,result);return result;
     }
     private static final class Analysis {
         final CompilationUnitTree unit; final Trees trees; final Elements elements; final Types types;
@@ -408,13 +496,86 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             if(node instanceof ReturnTree){Scope scope=scope(a,parent);return scope==null||scope.getEnclosingMethod()==null?null:scope.getEnclosingMethod().getReturnType();}
             if(node instanceof ExpressionStatementTree||node instanceof BlockTree||node instanceof MethodTree)break;
             // Only the marker invocation itself is transparent; don't borrow the expected type of an outer call.
-            if(node instanceof MethodInvocationTree&&!((MethodInvocationTree)node).getMethodSelect().toString().endsWith(MARK))break;
+            if(node instanceof MethodInvocationTree&&!((MethodInvocationTree)node).getMethodSelect().toString().endsWith(MARK)){
+                MethodInvocationTree call=(MethodInvocationTree)node;int index=call.getArguments().indexOf(cursor.getLeaf());
+                TypeMirror selected=a.trees.getTypeMirror(new TreePath(parent,call.getMethodSelect()));
+                if(index>=0&&selected instanceof ExecutableType){List<? extends TypeMirror> params=((ExecutableType)selected).getParameterTypes();if(index<params.size())return params.get(index);}
+                break;
+            }
         }
         return null;
     }
     private static void rankType(Map<String,String> row,Analysis a,TypeMirror type) {
         if(a.expected==null||a.expected.getKind()==TypeKind.ERROR||type==null||type.getKind()==TypeKind.ERROR)return;
         try{row.put("typeRank",a.types.isAssignable(type,a.expected)?"0":"2");}catch(IllegalArgumentException incomplete){}
+    }
+    private static void rankCandidateType(Map<String,String> row,Analysis a,TypeMirror candidate) {
+        if(a.expected==null||a.expected.getKind()==TypeKind.ERROR||candidate==null||candidate.getKind()==TypeKind.ERROR)return;
+        try {
+            boolean compatible=a.types.isAssignable(candidate,a.expected)||diamondApplicable(a,candidate,a.expected);
+            row.put("typeRank",compatible?"0":"2");
+        } catch(IllegalArgumentException incomplete) {}
+    }
+    private static boolean diamondApplicable(Analysis a,TypeMirror candidate,TypeMirror expected) {
+        if(!(candidate instanceof DeclaredType))return false;
+        if(expected.getKind()==TypeKind.TYPEVAR)expected=((TypeVariable)expected).getUpperBound();
+        if(!(expected instanceof DeclaredType))return false;
+        TypeElement candidateElement=(TypeElement)((DeclaredType)candidate).asElement();
+        Set<Element> inferable=new HashSet<>(candidateElement.getTypeParameters());
+        Deque<TypeMirror> pending=new ArrayDeque<>();pending.add(candidate);
+        Set<String> visited=new HashSet<>();
+        while(!pending.isEmpty()) {
+            TypeMirror current=pending.removeFirst();
+            if(!(current instanceof DeclaredType)||!visited.add(current.toString()))continue;
+            DeclaredType declared=(DeclaredType)current;
+            if(a.types.isSameType(a.types.erasure(declared),a.types.erasure(expected))) {
+                return compatibleTypeArguments(a,declared.getTypeArguments(),((DeclaredType)expected).getTypeArguments(),inferable,new HashMap<>());
+            }
+            pending.addAll(a.types.directSupertypes(current));
+        }
+        return false;
+    }
+    private static boolean compatibleTypeArguments(Analysis a,List<? extends TypeMirror> candidates,
+            List<? extends TypeMirror> expected,Set<Element> inferable,Map<Element,TypeMirror> inferred) {
+        if(expected.isEmpty())return true;
+        if(candidates.size()!=expected.size())return false;
+        for(int i=0;i<candidates.size();i++) {
+            TypeMirror candidate=candidates.get(i),target=expected.get(i);
+            if(a.types.isSameType(candidate,target))continue;
+            if(candidate.getKind()==TypeKind.TYPEVAR&&inferable.contains(((TypeVariable)candidate).asElement())) {
+                Element parameter=((TypeVariable)candidate).asElement();
+                TypeMirror previous=inferred.putIfAbsent(parameter,target);
+                if(previous!=null&&!compatibleInference(a,previous,target))return false;
+                TypeMirror constraint=target;
+                if(target instanceof WildcardType) {
+                    WildcardType wildcard=(WildcardType)target;
+                    constraint=wildcard.getExtendsBound()!=null?wildcard.getExtendsBound():wildcard.getSuperBound();
+                    if(constraint==null)constraint=a.elements.getTypeElement("java.lang.Object").asType();
+                } else if(target.getKind()==TypeKind.TYPEVAR)constraint=((TypeVariable)target).getUpperBound();
+                TypeMirror bound=((TypeVariable)candidate).getUpperBound();
+                if(!a.types.isAssignable(a.types.erasure(constraint),a.types.erasure(bound)))return false;
+                continue;
+            }
+            if(target instanceof WildcardType) {
+                WildcardType wildcard=(WildcardType)target;
+                if(wildcard.getExtendsBound()!=null&&!a.types.isSubtype(candidate,wildcard.getExtendsBound()))return false;
+                if(wildcard.getSuperBound()!=null&&!a.types.isSubtype(wildcard.getSuperBound(),candidate))return false;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+    private static boolean compatibleInference(Analysis a,TypeMirror first,TypeMirror second) {
+        if(a.types.isSameType(first,second))return true;
+        if(first instanceof WildcardType)return wildcardAccepts(a,second,(WildcardType)first);
+        if(second instanceof WildcardType)return wildcardAccepts(a,first,(WildcardType)second);
+        return false;
+    }
+    private static boolean wildcardAccepts(Analysis a,TypeMirror type,WildcardType wildcard) {
+        if(wildcard.getExtendsBound()!=null)return a.types.isSubtype(type,wildcard.getExtendsBound());
+        if(wildcard.getSuperBound()!=null)return a.types.isSubtype(wildcard.getSuperBound(),type);
+        return true;
     }
     private static boolean publicType(TypeElement type) {
         if (type==null) return false;
@@ -504,6 +665,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             iconMetadata(value,a,e);
             value.put("detail",packageName(qualified));value.put("rank",String.valueOf(classRank(qualified,a.unit)));
             typeParameters(value,(TypeElement)e);
+            rankCandidateType(value,a,type);
         }
     }
     private static void typeParameters(Map<String,String> value,TypeElement type) {
@@ -655,7 +817,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             @Override public Void visitMemberReference(MemberReferenceTree n,Void u){if(n.getName().contentEquals(MARK))found[0]=getCurrentPath();return super.visitMemberReference(n,u);}
         }.scan(a.unit,null);return found[0];
     }
-    private void addPostfix(Map<String,Map<String,String>> result,Analysis a,Scope scope,TreePath receiver,String text,int base,int start,int end,String prefix,boolean isType,boolean fullUnit)throws IOException {
+    private void addPostfix(Map<String,Map<String,String>> result,Analysis a,Scope scope,TreePath receiver,String text,int base,int start,int end,String prefix,boolean isType,boolean fullUnit,boolean nativeImports,int markerDelta)throws IOException {
         long position=a.trees.getSourcePositions().getStartPosition(a.unit,receiver.getLeaf());int from=(int)position-base;
         if(from<0||from>=start-1)return;
         String expression=text.substring(from,start-1);TypeMirror type=a.trees.getTypeMirror(receiver);
@@ -676,29 +838,79 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
         // The caret is between the two pieces, never encoded in user-controlled source.
         Map<String,String[]> templates=new LinkedHashMap<>();
         Map<String,String> variable=null;
+        String field=null;
+        int fieldAt=-1;
+        boolean allowImports=fullUnit||nativeImports;
+        JavaVariableInference inference=new JavaVariableInference(a.unit,a.trees,a.elements,a.types,scope,receiver);
+        Set<String> occupied=new HashSet<>();
         if(isType) {
             Element e=a.trees.getElement(receiver);
             if(e instanceof TypeElement&&canInstantiate(a,scope,(TypeElement)e))
-                templates.put("new",new String[]{"new "+expression+"(",")"});
+                templates.put("new",new String[]{"new ${expr}(",")"});
         }else {
             TreePath container=statement&&call.getParentPath()!=null?call.getParentPath().getParentPath():null;
-            if(statement&&type.getKind()!=TypeKind.VOID&&type.getKind()!=TypeKind.NULL&&container!=null
+            if(matches("var",prefix)&&statement&&type.getKind()!=TypeKind.VOID&&type.getKind()!=TypeKind.NULL&&container!=null
                     &&(container.getLeaf() instanceof BlockTree||container.getLeaf() instanceof CaseTree&&((CaseTree)container.getLeaf()).getStatements()!=null)){
-                variable=new JavaVariableInference(a.unit,a.trees,a.elements,a.types,scope,receiver).declaration(expression,fullUnit);
-                if(variable!=null){int cursor=Integer.parseInt(variable.get("caret"));String insertion=variable.get("insert");templates.put("var",new String[]{insertion.substring(0,cursor),insertion.substring(cursor)});}
+                variable=inference.declaration(expression,allowImports);
+                if(variable!=null)templates.put("var",new String[0]);
             }
-            if(statement&&type.getKind()!=TypeKind.VOID){templates.put("sout",new String[]{"System.out.println("+expression+");",""});templates.put("return",new String[]{"return "+expression+";",""});}
-            if(statement&&!type.getKind().isPrimitive()){templates.put("nn",new String[]{"if ("+expression+" != null) {\n"+indent+"    ","\n"+indent+"}"});templates.put("null",new String[]{"if ("+expression+" == null) {\n"+indent+"    ","\n"+indent+"}"});}
-            if(type.getKind()==TypeKind.BOOLEAN||type.toString().equals("java.lang.Boolean")){if(statement)templates.put("if",new String[]{"if ("+expression+") {\n"+indent+"    ","\n"+indent+"}"});templates.put("not",new String[]{"!("+expression+")",""});}
+            if(statement&&type.getKind()!=TypeKind.VOID)templates.put("return",new String[]{"return ${expr};",""});
+            boolean collection=assignable(a,type,"java.util.Collection"),iterable=assignable(a,type,"java.lang.Iterable");
+            String declaration=inference.typeSpelling(type),item="java.lang.Object";
+            if(type.getKind()==TypeKind.ARRAY)item=inference.typeSpelling(((ArrayType)type).getComponentType());
+            else if(iterable){TypeMirror iterableType=asSuper(a,type,"java.lang.Iterable",0);if(iterableType instanceof DeclaredType&&!((DeclaredType)iterableType).getTypeArguments().isEmpty())item=inference.typeSpelling(((DeclaredType)iterableType).getTypeArguments().get(0));}
+            if(item==null)item="java.lang.Object";
+            new TreeScanner<Void,Void>(){
+                @Override public Void visitVariable(VariableTree n,Void p){occupied.add(n.getName().toString());return super.visitVariable(n,p);}
+                @Override public Void visitIdentifier(IdentifierTree n,Void p){occupied.add(n.getName().toString());return null;}
+            }.scan(a.unit,null);
+            JavaPostfixTemplates.add(templates,type.toString(),item,indent,statement,!type.getKind().isPrimitive(),iterable,collection,assignable(a,type,"java.lang.AutoCloseable"),assignable(a,type,"java.lang.Throwable"),declaration,occupied);
+            if(container==null||!(container.getLeaf() instanceof BlockTree||container.getLeaf() instanceof CaseTree))templates.remove("castvar");
+            if(statement&&fullUnit&&scope!=null&&scope.getEnclosingClass()!=null&&scope.getEnclosingMethod()!=null&&type.getKind()!=TypeKind.VOID){
+                TypeElement owner=scope.getEnclosingClass();Tree declared=a.trees.getTree(owner);long closing=declared==null?-1:a.trees.getSourcePositions().getEndPosition(a.unit,declared)-base-1-markerDelta;
+                if(closing>=0&&closing<text.length()&&declaration!=null&&fieldType(type)&&!Set.of(ElementKind.INTERFACE,ElementKind.ANNOTATION_TYPE).contains(owner.getKind())&&!owner.getKind().name().equals("RECORD")){
+                    Set<String> used=new HashSet<>();for(Element member:a.elements.getAllMembers(owner))used.add(member.getSimpleName().toString());
+                    String name="value";for(int i=1;used.contains(name);i++)name="value"+i;
+                    boolean stat=scope.getEnclosingMethod().getModifiers().contains(Modifier.STATIC);
+                    templates.put("field",new String[]{(stat?owner.getSimpleName():"this")+"."+name+" = ${expr};",""});
+                    field="\n    private "+(stat?"static ":"")+declaration+" "+name+";\n";
+                    fieldAt=(int)closing;
+                }
+            }
+            if(!(receiver.getLeaf() instanceof MethodInvocationTree)&&!(receiver.getLeaf() instanceof NewClassTree)&&!(receiver.getLeaf() instanceof AssignmentTree)&&!(receiver.getLeaf() instanceof CompoundAssignmentTree))templates.remove("try");
+            ExecutableElement enclosing=scope==null?null:scope.getEnclosingMethod();
+            if(enclosing==null||enclosing.getReturnType().getKind()==TypeKind.VOID||!a.types.isAssignable(type,enclosing.getReturnType()))templates.remove("return");
+            Element selector=a.types.asElement(type);if(statement&&selector!=null&&selector.getKind()==ElementKind.ENUM)templates.put("switch",new String[]{"switch (${expr}) {\n"+indent+"    default:\n"+indent+"        ","\n"+indent+"        break;\n"+indent+"}"});
         }
+        JavaGeneratedNames names=null;
+        String newline=text.contains("\r\n")?"\r\n":"\n";
         for(Map.Entry<String,String[]> template:templates.entrySet())if(matches(template.getKey(),prefix)) {
-            String[] pieces=template.getValue();int cursor=pieces[0].length();String insertion=pieces[0]+pieces[1];
-            Map<String,String> row=add(result,template.getKey(),template.getKey()+" — "+insertion.replace('\n',' '),insertion,"","postfix",cursor);
+            String key=template.getKey();
+            if(names==null)names=new JavaGeneratedNames(a.unit,a.trees,a.elements,receiver);
+            String loopName=JavaPostfixTemplates.unique(key.equals("fori")||key.equals("forr")?"i":"item",occupied);
+            Map<String,String> plan=key.equals("var")?variable:JavaPostfixTemplates.render(template.getValue(),expression,loopName,newline,new JavaGeneratedNames(names),allowImports,key.equals("field")?field:null);
+            String insertion=plan.get("insert");
+            Map<String,String> row=add(result,key,key+" — "+insertion.replace('\n',' '),insertion,"","postfix",Integer.parseInt(plan.get("caret")));
+            row.putAll(plan);
+            if(nativeImports&&plan.containsKey("imports")){
+                Map<String,String> fallback=key.equals("var")?inference.declaration(expression,false):JavaPostfixTemplates.render(template.getValue(),expression,loopName,newline,new JavaGeneratedNames(names),false,null);
+                fallback.forEach((k,v)->row.put("fallback."+k,v));
+            }
             row.put("replaceStart",String.valueOf(from));row.put("replaceEnd",String.valueOf(end));row.put("detail",insertion.replace('\n',' '));row.put("rank","-10");
-            row.put("statement",String.valueOf(!template.getKey().equals("new")&&!template.getKey().equals("not")));
-            if(template.getKey().equals("var"))row.putAll(variable);
+            row.put("statement",String.valueOf(!Set.of("new","not","!","par","cast","opt","stream","toList","toSet","format","lambda","reqnonnull").contains(template.getKey())));
+            if(key.equals("field"))row.put("extraStart",String.valueOf(fieldAt));
+            if(template.getKey().equals("cast"))row.put("selectionStart","1");
+            if(template.getKey().equals("castvar"))row.put("selectionStart",String.valueOf(insertion.indexOf('(')+1));
         }
     }
+    private static TypeMirror asSuper(Analysis a,TypeMirror type,String name,int depth){if(depth>20)return null;Element e=a.types.asElement(type);if(e instanceof TypeElement&&((TypeElement)e).getQualifiedName().contentEquals(name))return type;for(TypeMirror parent:a.types.directSupertypes(type)){TypeMirror found=asSuper(a,parent,name,depth+1);if(found!=null)return found;}return null;}
+    private static boolean fieldType(TypeMirror type){
+        if(type.getKind().isPrimitive())return true;
+        if(type.getKind()==TypeKind.ARRAY)return fieldType(((ArrayType)type).getComponentType());
+        if(type.getKind()==TypeKind.WILDCARD){WildcardType w=(WildcardType)type;return (w.getExtendsBound()==null||fieldType(w.getExtendsBound()))&&(w.getSuperBound()==null||fieldType(w.getSuperBound()));}
+        if(type instanceof DeclaredType){DeclaredType d=(DeclaredType)type;NestingKind nesting=((TypeElement)d.asElement()).getNestingKind();if(nesting==NestingKind.LOCAL||nesting==NestingKind.ANONYMOUS)return false;for(TypeMirror arg:d.getTypeArguments())if(!fieldType(arg))return false;return true;}return false;
+    }
+    private static boolean assignable(Analysis a,TypeMirror type,String target){TypeElement element=a.elements.getTypeElement(target);try{return element!=null&&a.types.isAssignable(a.types.erasure(type),a.types.erasure(element.asType()));}catch(IllegalArgumentException badType){return false;}}
     private List<Map<String,String>> organize(Map<String,Object> input,String source)throws IOException {
         @SuppressWarnings("unchecked") List<String> names=(List<String>)input.getOrDefault("importNames",Collections.emptyList());
         @SuppressWarnings("unchecked") List<String> editable=(List<String>)input.getOrDefault("editableImports",names);
@@ -784,5 +996,5 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
         if(simple.isEmpty()||!Character.isUpperCase(simple.charAt(0)))return;
         classes.computeIfAbsent(simple,k->new TreeSet<>()).add(qualified);
     }
-    @Override public void close() throws IOException { if(files!=null)files.close(); }
+    @Override public void close() throws IOException { replies.clear();analyses.clear();sourceNames.clear();if(files!=null)files.close(); }
 }

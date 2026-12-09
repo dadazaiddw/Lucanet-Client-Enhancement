@@ -21,7 +21,7 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
     private final ThreadPoolExecutor analysis;
     private final ScheduledExecutorService settings;
     private final BooleanSupplier current;
-    private boolean enabled=true,closed;
+    private boolean enabled=FeatureSettings.javaEditorAssist(),closed;
     private int completionFontSize=FeatureSettings.javaCompletionFontSize();
     private int settingsTicks;
     private long requestOrder;
@@ -88,6 +88,7 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
         }
     }
     static boolean isJavaEditor(JTextComponent text) {
+        if(Boolean.TRUE.equals(text.getClientProperty(JavaEditorView.EXPANDED)))return true;
         if(text.getClientProperty(CustomJavaModel.DOCUMENT) instanceof Map)return true;
         for(Component c=text.getParent();c!=null;c=c.getParent())
             if(c.getClass().getName().equals(SOURCE.replace('/','.')))return true;
@@ -121,6 +122,9 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
                         ||name.equals("cn.lucanet.enhancement.exit.JavaGeneratedNames")||name.startsWith("cn.lucanet.enhancement.exit.JavaGeneratedNames$")
                         ||name.equals("cn.lucanet.enhancement.exit.JavaTypeSpelling")||name.startsWith("cn.lucanet.enhancement.exit.JavaTypeSpelling$")
                         ||name.equals("cn.lucanet.enhancement.exit.JavaVariableInference")||name.startsWith("cn.lucanet.enhancement.exit.JavaVariableInference$")
+                        ||name.equals("cn.lucanet.enhancement.exit.JavaSemanticCommands")||name.startsWith("cn.lucanet.enhancement.exit.JavaSemanticCommands$")
+                        ||name.equals("cn.lucanet.enhancement.exit.JavaMethodExtraction")||name.startsWith("cn.lucanet.enhancement.exit.JavaMethodExtraction$")
+                        ||name.equals("cn.lucanet.enhancement.exit.JavaPostfixTemplates")||name.startsWith("cn.lucanet.enhancement.exit.JavaPostfixTemplates$")
                         ||name.equals("cn.lucanet.enhancement.exit.JavaMemberGeneration")||name.startsWith("cn.lucanet.enhancement.exit.JavaMemberGeneration$")) {
                         Class<?> type=findLoadedClass(name);if(type==null)type=findClass(name);if(resolve)resolveClass(type);return type;
                     }
@@ -175,43 +179,97 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
         int diagnosticGeneration;
         WeakReference<Object> observedCode=new WeakReference<>(null);
         Map<String,List<String>> observedImports;
-        boolean organizing;
+        boolean organizing;Future<?> importPending;int lifecycle;
         final DefaultListModel<Map<String,String>> model=new DefaultListModel<>();
         final JList<Map<String,String>> list=new JList<>(model);
         final JavaCompletionPopup popup=new JavaCompletionPopup(list);
-        JPopupMenu generationMenu;JDialog generationDialog;
+        JavaGenerationMenu generationMenu;JDialog generationDialog;
         final Map<String,Boolean> nativeOptions=new LinkedHashMap<>();
         InputMap originalInput,overlayInput;ActionMap originalActions,overlayActions;
+        final Map<KeyStroke,Action> shortcuts=new HashMap<>();
         Document document;boolean installed,editing,detached;int generation;
         Future<?> pending;int replaceStart,replaceEnd;String snapshot;boolean parameterPopup;String lookupPrefix="";
         JavaVariableTemplate variableTemplate;
-        final FocusListener focus=new FocusAdapter(){@Override public void focusLost(FocusEvent e){variableTemplate=null;dismiss();}};
+        JavaLiveTemplates.Session liveTemplate;
+        JavaEditorView view;
+        JavaEditorCommands commands;
+        JavaInlineCompletion inline;
+        final FocusListener focus=new FocusAdapter(){@Override public void focusLost(FocusEvent e){resetFormatChord();variableTemplate=null;liveTemplate=null;dismiss();}};
         final CaretListener caret=e->caretChanged();
-        private void caretChanged(){if(!editing){if(variableTemplate!=null&&!variableTemplate.contains(text.get()))variableTemplate=null;generation++;cancelAnalysis(pending);hide();if(parameterPopup&&installed)delay.restart();}}
+        private void caretChanged(){if(!editing){if(variableTemplate!=null&&!variableTemplate.contains(text.get()))variableTemplate=null;if(liveTemplate!=null&&liveTemplate.loop&&!liveTemplate.contains(text.get()))liveTemplate=null;generation++;cancelAnalysis(pending);hide();if(parameterPopup&&installed)delay.restart();}}
         final KeyEventDispatcher popupKeys;
+        int acceptedKey;
+        boolean formatModifiersHeld, sawLPress;
+        private void resetFormatChord(){formatModifiersHeld=false;sawLPress=false;}
+        private boolean formatOnReleaseOnly(KeyEvent event){
+            int code=event.getKeyCode();
+            boolean exact=event.getModifiersEx()==(InputEvent.CTRL_DOWN_MASK|InputEvent.ALT_DOWN_MASK);
+            if(code==KeyEvent.VK_CONTROL||code==KeyEvent.VK_ALT){
+                formatModifiersHeld=event.getID()==KeyEvent.KEY_PRESSED&&exact;
+                return false;
+            }
+            if(code!=KeyEvent.VK_L)return false;
+            if(event.getID()==KeyEvent.KEY_PRESSED){sawLPress=true;return false;}
+            if(event.getID()!=KeyEvent.KEY_RELEASED)return false;
+            boolean missingPress=formatModifiersHeld&&exact&&!sawLPress;
+            sawLPress=false;
+            return missingPress;
+        }
         private KeyEventDispatcher createPopupKeys(){return event->{
             JTextComponent target=text.get();
-            if(!installed||target==null||event.getComponent()!=target||!popup.isVisible()||event.getID()!=KeyEvent.KEY_PRESSED)return false;
+            if(!installed||closed||target==null||!target.isEditable()||!target.isEnabled()||event.isConsumed())return false;
+            if(generationMenu!=null&&generationMenu.isVisible()&&generationMenu.dispatchKeyEvent(event)){
+                if(!generationMenu.isVisible()&&event.getID()==KeyEvent.KEY_PRESSED)acceptedKey=event.getKeyCode();
+                return true;
+            }
+            Component source=event.getComponent();
+            if(source!=target){
+                if(!target.isFocusOwner()||!popup.isVisible()&&acceptedKey==0)return false;
+                if(source!=SwingUtilities.getWindowAncestor(target)&&source!=SwingUtilities.getRootPane(target)&&!popup.owns(source))return false;
+            }
+            boolean releasedFormat=formatOnReleaseOnly(event);
+            if(acceptedKey!=0){
+                if(event.getID()==KeyEvent.KEY_TYPED){event.consume();return true;}
+                if(event.getID()==KeyEvent.KEY_RELEASED&&event.getKeyCode()==acceptedKey){acceptedKey=0;event.consume();return true;}
+                if(event.getID()==KeyEvent.KEY_PRESSED)acceptedKey=0;
+            }
             int code=event.getKeyCode();
-            if(code==KeyEvent.VK_ENTER&&finishVariable()){event.consume();return true;}
-            if(code==KeyEvent.VK_ESCAPE){dismiss();event.consume();return true;}
-            if(parameterPopup||list.getSelectedValue()!=null&&"info".equals(list.getSelectedValue().get("kind")))return false;
-            if(code==KeyEvent.VK_DOWN||code==KeyEvent.VK_UP){int next=list.getSelectedIndex()+(code==KeyEvent.VK_DOWN?1:-1);list.setSelectedIndex(Math.max(0,Math.min(model.size()-1,next)));list.ensureIndexIsVisible(list.getSelectedIndex());event.consume();return true;}
-            if(code==KeyEvent.VK_ENTER||code==KeyEvent.VK_TAB){accept();event.consume();return true;}
-            return false;
+            if(event.getID()==KeyEvent.KEY_PRESSED&&candidateVisible()){
+                if(code==KeyEvent.VK_Q&&event.getModifiersEx()==InputEvent.CTRL_DOWN_MASK){commands.documentation(list.getSelectedValue());event.consume();return true;}
+            }
+            // Native SyntaxTextArea.activate() reinstalls AutoCompletion and can overwrite
+            // InputMap entries. Route only our own exact keys before native listeners and
+            // focus traversal; other editors and unbound keys keep their normal handling.
+            KeyStroke stroke;
+            if(event.getID()==KeyEvent.KEY_TYPED){
+                if(event.isControlDown()||event.isAltDown()||event.isMetaDown()||event.isAltGraphDown())return false;
+                stroke=KeyStroke.getKeyStroke(event.getKeyChar());
+            }else if(releasedFormat)stroke=KeyStroke.getKeyStroke("control alt L");
+            else if(event.getID()==KeyEvent.KEY_PRESSED)stroke=KeyStroke.getKeyStrokeForEvent(event);
+            else return false;
+            if((code==KeyEvent.VK_DOWN||code==KeyEvent.VK_UP||code==KeyEvent.VK_KP_DOWN||code==KeyEvent.VK_KP_UP)&&event.getModifiersEx()==0&&!candidateVisible())return false;
+            if(code==KeyEvent.VK_TAB&&target.getFocusTraversalKeysEnabled()&&!candidateVisible()&&!hasTabAction(target)&&target.getFocusTraversalKeys(event.isShiftDown()?KeyboardFocusManager.BACKWARD_TRAVERSAL_KEYS:KeyboardFocusManager.FORWARD_TRAVERSAL_KEYS).contains(stroke))return false;
+            Action action=shortcuts.get(stroke);if(action==null)return false;
+            if(event.getID()==KeyEvent.KEY_PRESSED)acceptedKey=code;
+            event.consume();action.actionPerformed(new ActionEvent(target,ActionEvent.ACTION_PERFORMED,"keyboard",event.getWhen(),event.getModifiersEx()));return true;
         };}
         Binding(JTextComponent editor) {
-            text=new WeakReference<>(editor);popupKeys=createPopupKeys();delay=new javax.swing.Timer(100,e->requestAutomatic());delay.setRepeats(false);
+            text=new WeakReference<>(editor);popupKeys=createPopupKeys();delay=new javax.swing.Timer(65,e->requestAutomatic());delay.setRepeats(false);
             importDelay=new javax.swing.Timer(400,e->organizeImports(false));importDelay.setRepeats(false);
             Object display=editor.getClientProperty(JavaSourceDiagnostics.DISPLAY);
             diagnostics=display instanceof JavaSourceDiagnostics?(JavaSourceDiagnostics)display:null;
             diagnosticDelay=new javax.swing.Timer(500,e->checkDiagnostics());diagnosticDelay.setRepeats(false);
-            list.addMouseListener(new MouseAdapter(){@Override public void mouseClicked(MouseEvent e){if(e.getClickCount()==2&&!parameterPopup)accept();}});
+            list.addMouseListener(new MouseAdapter(){@Override public void mouseClicked(MouseEvent e){if(SwingUtilities.isLeftMouseButton(e)&&e.getClickCount()==2&&!parameterPopup)accept();}});
             editor.addPropertyChangeListener(this);
         }
         private void requestAutomatic() {
-            JTextComponent target=text.get();if(target==null)return;
+            JTextComponent target=text.get();if(!installed||target==null)return;
             if(variableTemplate!=null&&variableTemplate.contains(target))return;
+            if(liveTemplate!=null&&liveTemplate.contains(target))return;
+            if(inline!=null&&inline.available())return;
+            String abbreviation=JavaLiveTemplates.key(target);
+            if(JavaLiveTemplates.TEMPLATES.containsKey(abbreviation)&&JavaLiveTemplates.eligible(target.getText(),target.getCaretPosition()-abbreviation.length(),abbreviation)){showTemplates();return;}
+            if(target.getCaretPosition()>=2&&target.getText().substring(0,target.getCaretPosition()).endsWith("..")&&JavaEditing.codeAt(target.getText(),target.getCaretPosition())){commands.commandCompletion();return;}
             String operation=automaticOperation(target.getText(),target.getCaretPosition(),parameterPopup);
             if(operation==null){parameterPopup=false;hide();return;}
             request(operation,false);
@@ -222,7 +280,8 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
             if(active&&!installed)install(target);else if(!active&&installed)uninstall(target);
             popup.fontSize(completionFontSize);
             if(generationMenu!=null&&generationMenu.getFont().getSize()!=completionFontSize){JavaGenerationDialog.font(generationMenu,completionFontSize);if(generationMenu.isVisible())generationMenu.pack();}
-            if(generationDialog!=null&&generationDialog.isDisplayable()&&generationDialog.getContentPane().getFont().getSize()!=completionFontSize){JavaGenerationDialog.font(generationDialog,completionFontSize);JavaGenerationDialog.fit(generationDialog);}
+            if(generationDialog!=null&&generationDialog.isDisplayable()&&JavaEditorDialogs.configuredFont(generationDialog,0)!=completionFontSize)
+                JavaEditorDialogs.fit(generationDialog,target,null,completionFontSize);
         }
         void checkImports() {
             JTextComponent target=text.get();if(!installed||editing||organizing||target==null||!target.isShowing())return;
@@ -243,13 +302,22 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
             }catch(Throwable unavailable){/* Native editors may be between selections; the next snapshot retries. */}
         }
         private void install(JTextComponent target) {
-            installed=true;originalInput=target.getInputMap();originalActions=target.getActionMap();
+            installed=true;lifecycle++;originalInput=target.getInputMap();originalActions=target.getActionMap();
             overlayInput=new InputMap();overlayInput.setParent(originalInput);overlayActions=new ActionMap();overlayActions.setParent(originalActions);
             target.setInputMap(JComponent.WHEN_FOCUSED,overlayInput);target.setActionMap(overlayActions);
+            view=new JavaEditorView(target);
+            inline=new JavaInlineCompletion(target);
+            commands=new JavaEditorCommands(target,this::bind,this::edit,this::request,this::hint);
+            commands.install();
+            bind("control B",()->{dismiss();view.toggle();});
+            bind("alt shift BACK_SLASH",()->{dismiss();if(!inline.request())hint("当前文档没有匹配的完整行建议");});
+            bind("control RIGHT",()->{if(inline.available())inline.accept(1);else originalAction(target,KeyStroke.getKeyStroke("control RIGHT"));});
+            bind("END",()->{if(inline.available())inline.accept(2);else originalAction(target,KeyStroke.getKeyStroke("END"));});
             bind("control SPACE",()->request("complete",true));bind("control P",()->request("parameters",true));
+            bind("control shift SPACE",()->request("smart",true));
             bind("alt ENTER",()->request(diagnostics==null?"import":"quickFix",true));
-            if(diagnostics!=null){bind("control O",()->request("override",true));bind("alt INSERT",this::showGenerationMenu);}
-            bind("control D",()->edit(JavaEditing::duplicate));bind("control Y",()->edit(JavaEditing::deleteLines));
+            if(diagnostics!=null){bind("control O",()->request("override",true));bind("control I",()->request("override",true));bind("alt INSERT",this::showGenerationMenu);}
+            bind("control D",()->edit(JavaEditing::deleteLines));bind("control Y",()->edit(JavaEditing::duplicate));
             bind("control SLASH",()->edit(JavaEditing::comment));bind("control shift SLASH",()->edit(JavaEditing::blockComment));
             bind("alt shift UP",()->edit(t->JavaEditing.move(t,-1)));bind("alt shift DOWN",()->edit(t->JavaEditing.move(t,1)));
             bind("shift ENTER",()->edit(JavaEditing::newLine));bind("control shift J",()->edit(JavaEditing::join));
@@ -260,18 +328,34 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
                 edit(t->JavaEditing.typePair(t,delimiter));
                 if(delimiter=='(')request("parameters",false);
             });
-            bind("BACK_SPACE",()->{if(variableTemplate!=null&&variableTemplate.contains(target)){originalAction(target,KeyStroke.getKeyStroke("BACK_SPACE"));return;}final boolean[] handled={false};edit(t->handled[0]=JavaEditing.backspacePair(t));if(!handled[0])originalAction(target,KeyStroke.getKeyStroke("BACK_SPACE"));});
-            bind("ENTER",()->{if(finishVariable())return;final boolean[] handled={false};edit(t->handled[0]=JavaEditing.enterPair(t));if(!handled[0])originalAction(target,KeyStroke.getKeyStroke("ENTER"));});
-            bind("ESCAPE",()->{if(variableTemplate!=null){variableTemplate=null;dismiss();target.setCaretPosition(target.getSelectionEnd());}else originalAction(target,KeyStroke.getKeyStroke("ESCAPE"));});
+            for(String key:List.of("UP","DOWN","KP_UP","KP_DOWN"))bind(key,()->{
+                if(!candidateVisible()){originalAction(target,KeyStroke.getKeyStroke(key));return;}
+                int next=list.getSelectedIndex()+(key.endsWith("UP")?-1:1);
+                list.setSelectedIndex(Math.max(0,Math.min(model.size()-1,next)));list.ensureIndexIsVisible(list.getSelectedIndex());
+            });
+            bind("BACK_SPACE",()->{if(variableTemplate!=null&&variableTemplate.contains(target)||liveTemplate!=null&&liveTemplate.loop&&liveTemplate.contains(target)){originalAction(target,KeyStroke.getKeyStroke("BACK_SPACE"));return;}final boolean[] handled={false};edit(t->handled[0]=JavaEditing.backspacePair(t));if(!handled[0])originalAction(target,KeyStroke.getKeyStroke("BACK_SPACE"));});
+            bind("ENTER",()->{
+                if(candidateVisible()){accept(false);return;}
+                if(liveTemplate!=null&&liveTemplate.loop&&advanceTemplate(target,1)||finishVariable())return;
+                if(postfixAtCaret(target)&&Set.of("for","iter","fori","forr").contains(JavaLiveTemplates.key(target))){request("postfix",true,0,Map.of("newlineOnEmpty",true));return;}
+                enter(target);
+            });
+            bind("ESCAPE",()->{if(inline.available()){inline.close();return;}if(variableTemplate!=null||liveTemplate!=null){variableTemplate=null;liveTemplate=null;dismiss();target.setCaretPosition(target.getSelectionEnd());}else if(commands.escape())dismiss();else if(popup.isVisible())dismiss();else originalAction(target,KeyStroke.getKeyStroke("ESCAPE"));});
+            bind("shift TAB",()->{if(!advanceTemplate(target,-1))originalAction(target,KeyStroke.getKeyStroke("shift TAB"));});
+            bind("control J",this::showTemplates);
             bind("TAB",()->{
-                String before=target.getText().substring(0,target.getCaretPosition());
-                if(before.matches("(?s).*\\.(new|sout|return|nn|null|if|not|var)$")&&JavaEditing.codeAt(target.getText(),target.getCaretPosition())){request("postfix",true);return;}
-                final boolean[] expanded={false};edit(t->expanded[0]=JavaEditing.template(t));
-                if(!expanded[0])originalAction(target,KeyStroke.getKeyStroke("TAB"));
+                if(candidateVisible()){accept(true);return;}
+                if(advanceTemplate(target,1))return;
+                if(inline.available()){inline.accept(0);return;}
+                if(postfixAtCaret(target)){dismiss();request("postfix",true);return;}
+                String key=JavaLiveTemplates.key(target);
+                if(JavaLiveTemplates.TEMPLATES.containsKey(key)&&JavaLiveTemplates.eligible(target.getText(),target.getCaretPosition()-key.length(),key)){expandTemplate(target,key,target.getCaretPosition()-key.length(),target.getCaretPosition());return;}
+                originalAction(target,KeyStroke.getKeyStroke("TAB"));
             });
             option(target,"CloseCurlyBraces","getCloseCurlyBraces");option(target,"BracketMatchingEnabled","isBracketMatchingEnabled");
             option(target,"PaintMatchedBracketPair","getPaintMatchedBracketPair");option(target,"MarkOccurrences","getMarkOccurrences");
             document=target.getDocument();document.addDocumentListener(this);target.addFocusListener(focus);target.addCaretListener(caret);
+            commands.includeEditorActions();
             KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(popupKeys);
             if(diagnostics!=null)diagnosticDelay.restart();
         }
@@ -279,22 +363,40 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
             bind(KeyStroke.getKeyStroke(key),action);
         }
         private void bind(KeyStroke key,Runnable action) {
-            String id=ACTIVE+"."+key;overlayInput.put(key,id);
-            overlayActions.put(id,new AbstractAction(){@Override public void actionPerformed(ActionEvent e){if(installed&&!closed)action.run();}});
+            String id=ACTIVE+"."+key;overlayInput.put(key,id);final int session=lifecycle;
+            Action bound=new AbstractAction(){@Override public void actionPerformed(ActionEvent e){if(installed&&!closed&&session==lifecycle)action.run();}};
+            shortcuts.put(key,bound);overlayActions.put(id,bound);
+        }
+        private boolean candidateVisible(){return popup.isVisible()&&!parameterPopup&&list.getSelectedValue()!=null&&!"info".equals(list.getSelectedValue().get("kind"));}
+        private boolean postfixAtCaret(JTextComponent target){
+            String source=target.getText();int at=target.getCaretPosition();
+            return target.getSelectionStart()==target.getSelectionEnd()&&JavaPostfixTemplates.hasSuffix(source.substring(0,at))&&JavaEditing.codeAt(source,at);
+        }
+        private boolean hasTabAction(JTextComponent target){
+            if(liveTemplate!=null&&liveTemplate.contains(target)||inline.available()||postfixAtCaret(target))return true;
+            String key=JavaLiveTemplates.key(target);return JavaLiveTemplates.TEMPLATES.containsKey(key)&&JavaLiveTemplates.eligible(target.getText(),target.getCaretPosition()-key.length(),key);
+        }
+        private void enter(JTextComponent target){
+            boolean[] handled={false};edit(t->handled[0]=JavaEditing.enterPair(t));if(!handled[0])originalAction(target,KeyStroke.getKeyStroke("ENTER"));
+        }
+        private boolean advanceTemplate(JTextComponent target,int direction){
+            JavaLiveTemplates.Session session=liveTemplate;if(session==null||!session.contains(target))return false;
+            edit(editor->session.next(editor,direction));return true;
         }
         private void originalAction(JTextComponent target,KeyStroke key) {Object id=originalInput.get(key);Action action=id==null?null:originalActions.get(id);if(action!=null)action.actionPerformed(new ActionEvent(target,ActionEvent.ACTION_PERFORMED,""));}
         private void option(JTextComponent target,String property,String getter) {
             try{boolean old=(Boolean)JavaEditorContext.call(target,getter);nativeOptions.put(property,old);JavaEditorContext.call(target,"set"+property,true);}catch(Throwable ignored){}
         }
         private void edit(Consumer<JTextComponent> change) {
-            JTextComponent target=text.get();if(target==null||!target.isEditable()||!target.isEnabled())return;
-            variableTemplate=null;dismiss();editing=true;
-            try{JavaEditing.atomic(target,()->change.accept(target));}finally{editing=false;}
+            JTextComponent target=text.get();if(!installed||closed||target==null||!target.isEditable()||!target.isEnabled())return;
+            variableTemplate=null;if(liveTemplate!=null&&!liveTemplate.contains(target))liveTemplate=null;dismiss();editing=true;
+            try{JavaEditing.atomic(target,()->change.accept(target));}finally{editing=false;if(liveTemplate!=null&&!liveTemplate.valid)liveTemplate=null;}
         }
-        @Override public void insertUpdate(DocumentEvent e){if(variableTemplate!=null&&!variableTemplate.update(e,true))variableTemplate=null;changed();}
-        @Override public void removeUpdate(DocumentEvent e){if(variableTemplate!=null&&!variableTemplate.update(e,false))variableTemplate=null;changed();}
+        @Override public void insertUpdate(DocumentEvent e){if(liveTemplate!=null)liveTemplate.changed(e.getOffset(),e.getLength(),true);if(variableTemplate!=null&&!variableTemplate.update(e,true))variableTemplate=null;changed();}
+        @Override public void removeUpdate(DocumentEvent e){if(liveTemplate!=null)liveTemplate.changed(e.getOffset(),e.getLength(),false);if(variableTemplate!=null&&!variableTemplate.update(e,false))variableTemplate=null;changed();}
         @Override public void changedUpdate(DocumentEvent e){}
         private void changed(){
+            if(commands!=null)commands.changed();
             generation++;
             cancelAnalysis(pending);
             hide();
@@ -321,20 +423,21 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
             JTextComponent target=text.get();delay.stop();
             if(!installed||target==null||(!manual&&!target.isFocusOwner()))return;
             int at=target.getCaretPosition();String source=target.getText();
-            if(!operation.startsWith("generate:")&&!Set.of("parameters","quickFix","override").contains(operation)&&!JavaEditing.codeAt(source,at)){if(manual)hint("注释和字符串中不提供 Java 补全");return;}
+            if(!operation.startsWith("generate:")&&!operation.startsWith("ide:")&&!Set.of("parameters","quickFix","override").contains(operation)&&!JavaEditing.codeAt(source,at)){if(manual)hint("注释和字符串中不提供 Java 补全");return;}
             if(!operation.equals("parameters"))parameterPopup=false;
             if(!manual && operation.equals("complete") && at>0 && (source.charAt(at-1)=='('||source.charAt(at-1)==',')){request("parameters",false);return;}
             if(!manual&&operation.equals("complete")&&(at==0||!(Character.isJavaIdentifierPart(source.charAt(at-1))||source.charAt(at-1)=='.'||source.charAt(at-1)=='@')))return;
             try {
                 JavaEditorContext captured=new JavaEditorContext(target);
                 Map<String,Object> input=captured.request(target,operation);
+                input.put("selectionStart",target.getSelectionStart());input.put("selectionEnd",target.getSelectionEnd());
+                Object commandArgument=target.getClientProperty("lucanet.java.commandArgument");if(commandArgument instanceof String)input.put("commandArgument",commandArgument);
                 input.putAll(options);
-                int end=at;
-                if(operation.equals("import")||operation.equals("quickFix")){while(end<source.length()&&Character.isJavaIdentifierPart(source.charAt(end)))end++;input.put("caret",end);}
-                int begin=end;while(begin>0&&Character.isJavaIdentifierPart(source.charAt(begin-1)))begin--;
-                int replaceTo=end;while(replaceTo<source.length()&&Character.isJavaIdentifierPart(source.charAt(replaceTo)))replaceTo++;
+                int begin=at;while(begin>0&&Character.isJavaIdentifierPart(source.charAt(begin-1)))begin--;
+                if(operation.equals("postfix")&&begin==at&&at>=2&&source.startsWith(".!",at-2))begin--;
+                int replaceTo=at;while(replaceTo<source.length()&&Character.isJavaIdentifierPart(source.charAt(replaceTo)))replaceTo++;
                 final int start=begin,finish=replaceTo,token=++generation,originalCaret=at;
-                final String prefix=source.substring(begin,end);
+                final String prefix=source.substring(start,operation.equals("import")||operation.equals("quickFix")?finish:at);
                 cancelAnalysis(pending);
                 pending=submitAnalysis(0,()->{
                     try {
@@ -344,12 +447,26 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
                             JTextComponent editor=text.get();
                             if(!installed||closed||generation!=token||editor==null||!editor.getText().equals(source)||editor.getCaretPosition()!=originalCaret)return;
                             try{JavaEditorContext now=new JavaEditorContext(editor);Map<String,Object> current=now.request(editor,operation);
-                                if(now.code!=captured.code||now.part!=captured.part)return;
+                                if(now.code!=captured.code||now.part!=captured.part||now.unit!=captured.unit)return;
                                 if(!sameContext(input,current)){if(retry<2)request(operation,manual,retry+1,options);return;}
                             }catch(Throwable changed){return;}
                             if(values.isEmpty()){
                                 parameterPopup=false;
-                                if(manual)hint(noResult(operation));
+                                if(Boolean.TRUE.equals(options.get("newlineOnEmpty")))enter(editor);
+                                else if(manual)hint(noResult(operation));
+                                return;
+                            }
+                            if(operation.equals("expandTemplate")){
+                                snapshot=source;
+                                try{Map<String,String> plan=prepareTemplateImports(editor,values.get(0));if(plan!=null)insertTemplate(editor,(String)options.get("templateName"),(int)options.get("replaceStart"),(int)options.get("replaceEnd"),plan);}
+                                catch(Throwable error){failure(error,true);}return;
+                            }
+                            if(operation.startsWith("ide:")){
+                                if(values.get(0).containsKey("nativeMethod")){
+                                    try{dismiss();commands.escape();variableTemplate=null;liveTemplate=null;JavaNativeMethodEdit.apply(editor,captured,source,values.get(0));}
+                                    catch(IllegalStateException unavailable){hint(unavailable.getMessage());}
+                                    catch(Throwable error){failure(error,true);}
+                                }else commands.results(operation,source,values);
                                 return;
                             }
                             if(operation.equals("override")){showOverrides(editor,source,input,values);return;}
@@ -369,14 +486,14 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
         private void showGenerationMenu(){
             JTextComponent editor=text.get();if(!installed||editor==null||!editor.isShowing())return;dismiss();
             if(generationMenu!=null)generationMenu.setVisible(false);
-            final int caret=editor.getCaretPosition();final String source=editor.getText();
-            generationMenu=new JavaGenerationMenu(completionFontSize,kind->{if(!source.equals(editor.getText()))return;editor.setCaretPosition(caret);request(kind.equals("override")?"override":"generate:"+kind,true);});
+            final int caret=editor.getCaretPosition(),session=lifecycle;final String source=editor.getText();
+            generationMenu=new JavaGenerationMenu(completionFontSize,kind->{if(!installed||session!=lifecycle||!source.equals(editor.getText()))return;editor.setCaretPosition(caret);request(kind.equals("override")?"override":"generate:"+kind,true);});
             try{java.awt.geom.Rectangle2D rect=editor.modelToView2D(caret);if(rect!=null)generationMenu.show(editor,(int)rect.getX(),(int)rect.getMaxY());}catch(BadLocationException ignored){}
         }
         private void showGenerationFields(JTextComponent editor,String source,Map<String,Object> input,String operation,List<Map<String,String>> values){
-            final int caret=editor.getCaretPosition();
+            final int caret=editor.getCaretPosition(),session=lifecycle;
             generationDialog=JavaGenerationDialog.create(editor,values,completionFontSize,options->{
-                if(!installed||!source.equals(editor.getText()))return;
+                if(!installed||session!=lifecycle||!source.equals(editor.getText()))return;
                 try{if(!sameContext(input,new JavaEditorContext(editor).request(editor,operation)))return;editor.setCaretPosition(caret);editor.requestFocusInWindow();request(operation,true,0,options);}catch(Throwable error){failure(error,true);}
             });
             generationDialog.setVisible(true);
@@ -386,6 +503,7 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
                 case "parameters":return "当前调用暂无可解析的参数信息";
                 case "quickFix":return "此处没有可用的快速修复";
                 case "override":return "此处没有可重写的方法";
+                case "postfix":return "此后缀不适用于当前表达式类型或位置；方法体不支持 .field，void 方法不支持带值 .return";
                 default:return "没有匹配项，请继续输入或检查导包";
             }
         }
@@ -415,6 +533,7 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
             }catch(Throwable unavailable){/* The current script may be switching. */}
         }
         private void showOverrides(JTextComponent editor,String source,Map<String,Object> input,List<Map<String,String>> methods){
+            final int session=lifecycle;
             Window owner=SwingUtilities.getWindowAncestor(editor);
             JDialog picker=new JDialog(owner,"重写或实现方法",Dialog.ModalityType.DOCUMENT_MODAL);
             generationDialog=picker;if(owner!=null)picker.setIconImages(owner.getIconImages());
@@ -441,7 +560,7 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
             add.addActionListener(event->{
                 List<Map<String,String>> selected=choices.getSelectedValuesList();
                 picker.dispose();
-                if(selected.isEmpty()||!installed||!source.equals(editor.getText()))return;
+                if(selected.isEmpty()||!installed||session!=lifecycle||!source.equals(editor.getText()))return;
                 try{
                     if(!sameContext(input,new JavaEditorContext(editor).request(editor,"override")))return;
                     edit(target->JavaUnitImports.generated(target,selected));
@@ -463,20 +582,67 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
             picker.add(buttons,BorderLayout.SOUTH);
             picker.getRootPane().setDefaultButton(add);
             picker.getRootPane().registerKeyboardAction(event->picker.dispose(),KeyStroke.getKeyStroke("ESCAPE"),JComponent.WHEN_IN_FOCUSED_WINDOW);
-            picker.pack();
-            picker.setLocationRelativeTo(owner);
+            JavaEditorDialogs.fit(picker,editor,null,completionFontSize);
             picker.setVisible(true);
         }
         void show(List<Map<String,String>> values) {
-            JTextComponent target=text.get();if(target==null||!target.isShowing())return;
-            model.clear();for(Map<String,String> value:values)model.addElement(value);list.setSelectedIndex(0);
-            popup.setInvoker(target);popup.content(lookupPrefix,parameterPopup);
-            try{java.awt.geom.Rectangle2D rect=target.modelToView2D(target.getCaretPosition());if(rect!=null)popup.show(target,(int)rect.getX(),(int)rect.getMaxY());}catch(BadLocationException ignored){}
+            JTextComponent target=text.get();if(!installed||closed||target==null||!target.isShowing())return;
+            model.clear();model.addAll(values);list.setSelectedIndex(0);
+            try{java.awt.geom.Rectangle2D rect=target.modelToView2D(target.getCaretPosition());if(rect!=null)popup.showAt(target,rect.getBounds(),lookupPrefix,parameterPopup);}catch(BadLocationException ignored){}
         }
-        void accept() {
-            JTextComponent target=text.get();Map<String,String> item=list.getSelectedValue();
-            if(!installed||target==null||!target.isEditable()||!target.isEnabled()||item==null||parameterPopup||"info".equals(item.get("kind"))||!target.getText().equals(snapshot)){hide();return;}
+        private void showTemplates(){
+            dismiss(); // An already queued automatic lookup must not replace the template list.
+            JTextComponent target=text.get();String source=target.getText(),key=JavaLiveTemplates.key(target);int at=target.getCaretPosition(),start=at-key.length();
+            List<Map<String,String>> values=new ArrayList<>();
+            for(String name:JavaLiveTemplates.TEMPLATES.keySet())if(name.startsWith(key)&&JavaLiveTemplates.eligible(source,start,name))values.add(Map.of("name",name,"label",name+" — "+JavaLiveTemplates.parse(JavaLiveTemplates.TEMPLATES.get(name)).text.replace('\n',' '),"kind","template","insert",name,"caret",String.valueOf(name.length())));
+            snapshot=source;replaceStart=start;replaceEnd=at;lookupPrefix=key;parameterPopup=false;
+            if(values.isEmpty()){hint("当前位置没有匹配的模板；方法体内不能生成类字段或 main 方法");return;}
+            show(values);
+        }
+        private void expandTemplate(JTextComponent target,String key,int start,int end){
+            String body=JavaLiveTemplates.TEMPLATES.get(key);
+            if(JavaLiveTemplates.LOOPS.contains(key))body=body.replace(":Object}",":java.lang.Object}");
+            if(body.contains("java.")){
+                dismiss();request("expandTemplate",true,0,Map.of("templateName",key,"templateBody",body,"replaceStart",start,"replaceEnd",end));return;
+            }
+            insertTemplate(target,key,start,end,Map.of("insert",body));
+        }
+        private void insertTemplate(JTextComponent target,String key,int start,int end,Map<String,String> plan){
+            String signature="";
+            if(key.equals("soutp")||key.equals("soutm"))try{signature=new JavaEditorContext(target).partSignature();}catch(Throwable unavailable){/* Full-source and standalone editors can infer their own method. */}
+            String method=signature;
+            edit(editor->{
+                editor.setCaretPosition(end);
+                for(String name:plan.getOrDefault("imports","").split("\n"))if(!name.isBlank())JavaUnitImports.add(editor,name);
+                int shifted=editor.getCaretPosition()-end;
+                liveTemplate=JavaLiveTemplates.expand(editor,key,method,plan.get("insert"),start+shifted,end+shifted);
+            });
+            if(plan.containsKey("imports"))rememberGeneratedImports();
+        }
+        private Map<String,String> prepareTemplateImports(JTextComponent target,Map<String,String> selected)throws Throwable{
+            if(!selected.containsKey("fallback.insert"))return selected;
+            JavaEditorContext context=new JavaEditorContext(target);
+            Document before=target.getDocument();int caret=target.getCaretPosition();boolean useFallback=false;
+            for(String name:selected.get("imports").split("\n")){
+                try{if(context.importType(name).equals(name))useFallback=true;}
+                catch(Exception unavailable){useFallback=true;}
+                JavaEditorContext now=new JavaEditorContext(target);
+                if(!installed||before!=target.getDocument()||!target.getText().equals(snapshot)||now.part!=context.part||now.code!=context.code){
+                    hint("导包后编辑内容已变化，请重新触发补全");return null;
+                }
+            }
+            target.setCaretPosition(caret);
+            Map<String,String> plan=new HashMap<>(selected);plan.remove("imports");
+            if(useFallback)selected.forEach((key,value)->{if(key.startsWith("fallback."))plan.put(key.substring("fallback.".length()),value);});
+            return plan;
+        }
+        void accept(){accept(true);}
+        void accept(boolean replaceTail) {
+            JTextComponent target=text.get();Map<String,String> selected=list.getSelectedValue();
+            if(!installed||target==null||!target.isEditable()||!target.isEnabled()||selected==null||parameterPopup||"info".equals(selected.get("kind"))||!target.getText().equals(snapshot)){hide();return;}
             try {
+                Map<String,String> item=prepareTemplateImports(target,selected);if(item==null)return;
+                if("template".equals(item.get("kind"))){expandTemplate(target,item.get("name"),replaceStart,replaceEnd);return;}
                 String insert=item.get("insert");String qualified=item.get("import");
                 int cursor=Integer.parseInt(item.get("caret"));
                 if(qualified!=null&&!qualified.isEmpty()) {
@@ -487,19 +653,25 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
                     target.setCaretPosition(Math.min(oldCaret,target.getDocument().getLength()));
                 }
                 final int start=Integer.parseInt(item.getOrDefault("replaceStart",String.valueOf(replaceStart)));
-                int finish=Integer.parseInt(item.getOrDefault("replaceEnd",String.valueOf(replaceEnd)));
+                int finish=Integer.parseInt(item.getOrDefault("replaceEnd",String.valueOf(replaceTail?replaceEnd:target.getCaretPosition())));
                 boolean call=item.containsKey("call")||item.get("kind").equals("postfix")&&item.get("name").equals("new");
                 if(call){
                     String stem=insert.endsWith("()")?insert.substring(0,insert.length()-2):insert;
-                    JavaEditing.CallInsertion plan=JavaEditing.callInsertion(snapshot,finish,stem,!"method".equals(item.get("call")),!"false".equals(item.get("parametersExpected")));
+                    JavaEditing.CallInsertion plan=JavaEditing.callInsertion(snapshot,finish,stem,!"method".equals(item.get("call")),!"false".equals(item.get("parametersExpected")),"true".equals(item.get("diamond")));
                     insert=plan.text;finish=plan.end;cursor=plan.caret;call=plan.parameters;
                 }
                 if(item.get("kind").equals("postfix")&&(insert.endsWith(";")||"true".equals(item.get("statement")))&&finish<snapshot.length()&&snapshot.charAt(finish)==';')finish++;
                 final String value=insert;final int position=cursor,end=finish;
-                edit(editor->{JavaEditing.replace(editor,start,end,value);editor.setCaretPosition(start+position);
+                edit(editor->{if(item.containsKey("extraStart")){int extra=Integer.parseInt(item.get("extraStart"));JavaEditing.replace(editor,extra,extra,item.get("extraText"));}
+                    if (end - start != value.length() || !snapshot.startsWith(value, start)) JavaEditing.replaceLiteral(editor,start,end,value);
+                    editor.setCaretPosition(start+position);
                     if(item.containsKey("selectionStart"))editor.select(start+Integer.parseInt(item.get("selectionStart")),start+position);
                     for(String name:item.getOrDefault("imports","").split("\n"))if(!name.isBlank())JavaUnitImports.add(editor,name);
                     if(!item.containsKey("unitReference")&&qualified!=null&&!qualified.isEmpty()&&editor.getClientProperty(CustomJavaModel.DOCUMENT) instanceof Map&&!value.equals(qualified)&&!value.equals("new "+qualified+"()"))JavaUnitImports.add(editor,qualified);
+                    if(item.containsKey("loopOffsets")){
+                        liveTemplate=JavaLiveTemplates.Session.loop(editor.getCaretPosition()-position,position,item.get("loopName"),item.get("loopOffsets"));
+                        liveTemplate.select(editor);
+                    }
                 });
                 if("postfix".equals(item.get("kind"))&&"var".equals(item.get("name"))&&item.containsKey("selectionStart")){
                     // Imports may have shifted the declaration; the preserved selection is authoritative.
@@ -529,18 +701,18 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
                 if(context.sourceEditor!=null)JavaEditorContext.call(context.sourceEditor,"commitChanges");
                 Map<String,Object> input=context.request(target,"organize");String content=target.getText();
                 if(((List<?>)input.getOrDefault("importNames",Collections.emptyList())).isEmpty())return;
-                organizing=true;
-                submitAnalysis(manual?0:1,()->{try {
+                organizing=true;final int session=lifecycle;
+                importPending=submitAnalysis(manual?0:1,()->{try {
                     List<Map<String,String>> values=analyze(input);List<String> requested=new ArrayList<>();for(Map<String,String> row:values)requested.add(row.get("import"));
                     EventQueue.invokeLater(()->{
-                        try{if(!installed||closed||text.get()!=target)return;
+                        try{if(!installed||closed||session!=lifecycle||text.get()!=target)return;
                             if(!target.getText().equals(content)){observedImports=null;return;}
                             JavaEditorContext now=new JavaEditorContext(target);if(now.code!=context.code){observedImports=null;return;}
                             Map<String,Object> current=now.request(target,"organize");if(!sameContext(input,current)){observedImports=null;return;}
                             now.applyImports((List<String>)input.get("importNames"),requested);if(manual)hint("导包已整理");
-                        }catch(Throwable error){failure(error,manual);}finally{organizing=false;}
+                        }catch(Throwable error){failure(error,manual);}finally{if(session==lifecycle)organizing=false;}
                     });
-                }catch(Throwable error){EventQueue.invokeLater(()->{organizing=false;if(installed)failure(error,manual);});}});
+                }catch(Throwable error){EventQueue.invokeLater(()->{if(session==lifecycle){organizing=false;if(installed)failure(error,manual);}});}});
             }catch(Throwable error){organizing=false;failure(error,manual);}
         }
         private void hint(String message){parameterPopup=false;lookupPrefix="";Map<String,String> row=new HashMap<>();row.put("label",message);row.put("kind","info");show(Collections.singletonList(row));}
@@ -548,8 +720,11 @@ final class JavaEditorAssist implements AutoCloseable,AWTEventListener {
         void hide(){popup.setVisible(false);}
         void dismiss(){parameterPopup=false;generation++;delay.stop();cancelAnalysis(pending);hide();}
         private void uninstall(JTextComponent target) {
-            installed=false;variableTemplate=null;dismiss();importDelay.stop();observedImports=null;observedCode.clear();
-            if(generationMenu!=null)generationMenu.setVisible(false);if(generationDialog!=null)generationDialog.dispose();
+            resetFormatChord();
+            installed=false;lifecycle++;acceptedKey=0;shortcuts.clear();variableTemplate=null;liveTemplate=null;dismiss();model.clear();snapshot=null;lookupPrefix="";importDelay.stop();cancelAnalysis(importPending);organizing=false;observedImports=null;observedCode.clear();
+            if(view!=null){view.close();view=null;}if(commands!=null){commands.close();commands=null;}
+            if(inline!=null){inline.close();inline=null;}
+            if(generationMenu!=null){generationMenu.setVisible(false);generationMenu=null;}if(generationDialog!=null){generationDialog.dispose();generationDialog=null;}
             diagnosticDelay.stop();diagnosticGeneration++;diagnosticInput=null;cancelAnalysis(diagnosticPending);
             if(diagnostics!=null)diagnostics.clear();
             KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(popupKeys);

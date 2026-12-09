@@ -12,9 +12,15 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 internal enum UpdateState { Available, Current, Ahead, NoRelease }
+internal enum AssetRejectionCode { MissingPackage, VersionMismatch, InvalidUrl, InvalidSize, MissingDigest }
+internal sealed class ReleaseAssetIssue {
+    internal string AssetName, Message;
+    internal AssetRejectionCode Code;
+}
 internal sealed class ReleaseUpdate {
     internal UpdateState State;
-    internal string Version, PageUrl, AssetUrl, AssetName, Sha256;
+    internal string Version, PageUrl, AssetUrl, AssetName, Sha256, UnavailableReason;
+    internal readonly List<ReleaseAssetIssue> Rejections = new List<ReleaseAssetIssue>();
     internal long Size;
     internal bool CanDownload { get { return State == UpdateState.Available && !String.IsNullOrEmpty(AssetUrl) && !String.IsNullOrEmpty(Sha256); } }
 }
@@ -23,7 +29,7 @@ internal interface IUpdateService {
     Task<string> DownloadAsync(ReleaseUpdate release, IProgress<int> progress);
 }
 
-// 只读取指定仓库的稳定 Release，不读取分支源码，不写 GitHub，也不后台执行下载的程序。
+// 只读取指定仓库的稳定 Release；完整包校验通过后才交给原目录更新器。
 internal sealed class GitHubUpdateService : IUpdateService {
     private readonly HttpClient client;
     private readonly string cacheRoot;
@@ -51,8 +57,15 @@ internal sealed class GitHubUpdateService : IUpdateService {
 
     internal static Version ParseVersion(string text) {
         var match = Regex.Match(text ?? "", @"^[vV]?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$");
-        if (!match.Success) throw new InvalidDataException("发布版本号格式不受支持，请在 GitHub 发布页面确认。");
-        return new Version(Int32.Parse(match.Groups[1].Value), Int32.Parse(match.Groups[2].Value), Int32.Parse(match.Groups[3].Value), match.Groups[4].Success ? Int32.Parse(match.Groups[4].Value) : 0);
+        var parts = new int[4];
+        if (!match.Success) throw InvalidVersion(text);
+        for (int i = 0; i < parts.Length; i++) {
+            if (match.Groups[i + 1].Success && !Int32.TryParse(match.Groups[i + 1].Value, out parts[i])) throw InvalidVersion(text);
+        }
+        return new Version(parts[0], parts[1], parts[2], parts[3]);
+    }
+    private static InvalidDataException InvalidVersion(string text) {
+        return new InvalidDataException("版本号“" + (text ?? "空") + "”格式不受支持。Release Tag 应为 v1.2.3 或 v1.2.3.4；发布标题不能代替 Tag。");
     }
     internal static ReleaseUpdate ParseRelease(string json, string installedVersion) {
         var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
@@ -64,14 +77,38 @@ internal sealed class GitHubUpdateService : IUpdateService {
             State = comparison > 0 ? UpdateState.Available : comparison == 0 ? UpdateState.Current : UpdateState.Ahead };
         foreach (object value in GuiData.Items(GuiData.ValueOf(data,"assets"))) {
             var asset = GuiData.Map(value); string name = GuiData.TextOf(asset,"name");
-            if (!Regex.IsMatch(name, @"^lucanet-client-enhancement(?:-v?\d+\.\d+\.\d+(?:\.\d+)?)?\.zip$", RegexOptions.IgnoreCase)) continue;
+            var packageName = Regex.Match(name, @"^lucanet-client-enhancement(?:-v?(\d+\.\d+\.\d+(?:\.\d+)?))?\.zip$", RegexOptions.IgnoreCase);
+            if (!packageName.Success) continue;
+            if (packageName.Groups[1].Success) {
+                Version assetVersion = null;
+                try { assetVersion = ParseVersion(packageName.Groups[1].Value); } catch (InvalidDataException) { }
+                if (assetVersion != ParseVersion(version)) {
+                    RejectAsset(result, name, AssetRejectionCode.VersionMismatch, "附件版本与 Release Tag “" + version + "”不一致。请上传与 Tag 相同版本的完整 ZIP。"); continue;
+                }
+            }
             string url = GuiData.TextOf(asset,"browser_download_url"); string digest = GuiData.TextOf(asset,"digest"); long size;
-            if (!IsRepositoryUrl(url, "/releases/download/") || !Int64.TryParse(GuiData.TextOf(asset,"size"), out size) || size <= 0 || size > 128 * 1024 * 1024) continue;
+            if (!IsRepositoryUrl(url, "/releases/download/")) { RejectAsset(result, name, AssetRejectionCode.InvalidUrl, "下载地址不属于本项目的 Release 附件，请重新上传。"); continue; }
+            if (!Int64.TryParse(GuiData.TextOf(asset,"size"), out size) || size <= 0 || size > 128 * 1024 * 1024) {
+                RejectAsset(result, name, AssetRejectionCode.InvalidSize, "附件大小无效或超过 128 MiB，请重新打包上传。"); continue;
+            }
+            if (!Regex.IsMatch(digest, "^sha256:[0-9a-fA-F]{64}$")) {
+                RejectAsset(result, name, AssetRejectionCode.MissingDigest, "GitHub 尚未提供有效的 SHA-256 摘要，请稍后重试；持续出现时请重新上传附件。"); continue;
+            }
             result.AssetName = name; result.AssetUrl = url; result.Size = size;
-            if (Regex.IsMatch(digest, "^sha256:[0-9a-fA-F]{64}$")) result.Sha256 = digest.Substring(7).ToLowerInvariant();
-            break;
+            result.Sha256 = digest.Substring(7).ToLowerInvariant();
+            // 同时上传通用包和带版本号包时优先取本次发布的带版本号包。
+            if (packageName.Groups[1].Success) break;
+        }
+        if (String.IsNullOrEmpty(result.AssetUrl)) {
+            if (result.Rejections.Count == 0) RejectAsset(result, "", AssetRejectionCode.MissingPackage,
+                "Release Tag “" + version + "”未提供兼容的完整运行包。请上传 package.ps1 生成的 lucanet-client-enhancement-v" + result.Version + ".zip，不能使用 Source code ZIP。");
+            result.UnavailableReason = String.Join(Environment.NewLine, result.Rejections.Select(issue =>
+                (String.IsNullOrEmpty(issue.AssetName) ? "" : issue.AssetName + "：") + issue.Message));
         }
         return result;
+    }
+    private static void RejectAsset(ReleaseUpdate release, string name, AssetRejectionCode code, string message) {
+        release.Rejections.Add(new ReleaseAssetIssue { AssetName = name, Code = code, Message = message });
     }
     internal static bool IsRepositoryUrl(string text, string suffix) {
         Uri uri;
@@ -152,17 +189,22 @@ internal sealed class GitHubUpdateService : IUpdateService {
                 if (!files.Add(name.TrimEnd('/'))) throw new InvalidDataException("更新包含重复路径。");
                 if (!name.EndsWith("/") && entry.Length > 0) nonemptyFiles.Add(name);
             }
-            // 新交付包使用固定外层目录；仍支持旧的平铺包。全包校验后再选择实际程序目录。
-            const string packageDirectory = "lucanet-client-enhancement";
-            const string packagePrefix = packageDirectory + "/";
-            bool wrapped = files.Any(name => name.Equals(packageDirectory,StringComparison.OrdinalIgnoreCase) || name.StartsWith(packagePrefix,StringComparison.OrdinalIgnoreCase));
-            if (wrapped && (nonemptyFiles.Contains(packageDirectory) || files.Any(name => !name.Equals(packageDirectory,StringComparison.OrdinalIgnoreCase) && !name.StartsWith(packagePrefix,StringComparison.OrdinalIgnoreCase))))
-                throw new InvalidDataException("更新包必须只包含 lucanet-client-enhancement 文件夹，不能混用多种目录结构。");
-            string prefix = wrapped ? packagePrefix : "";
-            foreach (string required in new[] {"enhancement.exe","install.ps1","resolve-lucanet-jdk.ps1","tools/gui-service.ps1","tools/gui-core.ps1","dist/client-enhancement.jar"}) {
+            // 依据完整运行文件确定实际程序根目录，兼容平铺包及带一层文件夹的手工发布包。
+            // 不把 GitHub 自动生成的源码归档或混合目录误认成可执行更新。
+            string prefix = "";
+            if (!nonemptyFiles.Contains("enhancement.exe")) {
+                string[] roots = nonemptyFiles.Where(name => name.EndsWith("/enhancement.exe",StringComparison.OrdinalIgnoreCase) && name.Count(c => c == '/') == 1).ToArray();
+                if (roots.Length != 1) throw new InvalidDataException("更新包中未找到唯一的 enhancement.exe，请发布完整运行 ZIP。");
+                prefix = roots[0].Substring(0,roots[0].IndexOf('/')+1);
+                if (files.Any(name => !name.Equals(prefix.TrimEnd('/'),StringComparison.OrdinalIgnoreCase) && !name.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("更新包不能混用多个程序目录。");
+            } else if (nonemptyFiles.Any(name => name.EndsWith("/enhancement.exe",StringComparison.OrdinalIgnoreCase))) {
+                throw new InvalidDataException("更新包不能混用多个程序目录。");
+            }
+            foreach (string required in InPlaceUpdateInstaller.RuntimeFiles) {
                 if (!nonemptyFiles.Contains(prefix+required)) throw new InvalidDataException("该发布未提供兼容的完整更新包，请在 GitHub 发布页下载。缺少："+prefix+required);
             }
-            if (wrapped) applicationRoot = Path.Combine(destination,packageDirectory);
+            if (prefix.Length > 0) applicationRoot = Path.Combine(destination,prefix.TrimEnd('/'));
             Directory.CreateDirectory(destination);
             try {
                 // ZIP directory lengths are supplied by the archive, not verified output sizes.

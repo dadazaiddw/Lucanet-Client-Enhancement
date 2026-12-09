@@ -129,9 +129,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
         dialog.setContentPane(body);chooserFont.accept(fontSize);dialog.setLocationRelativeTo(owner);dialog.setVisible(true);name.requestFocusInWindow();
     }
     static boolean validName(String name){
-        if(name.isEmpty()||!Character.isJavaIdentifierStart(name.codePointAt(0)))return false;
-        for(int i=Character.charCount(name.codePointAt(0));i<name.length();){int ch=name.codePointAt(i);if(!Character.isJavaIdentifierPart(ch))return false;i+=Character.charCount(ch);}
-        return !Set.of("abstract","assert","boolean","break","byte","case","catch","char","class","const","continue","default","do","double","else","enum","extends","final","finally","float","for","goto","if","implements","import","instanceof","int","interface","long","native","new","package","private","protected","public","return","short","static","strictfp","super","switch","synchronized","this","throw","throws","transient","try","void","volatile","while","true","false","null","_","var","yield","record","sealed","permits").contains(name);
+        return JavaEditing.validIdentifier(name)&&!Set.of("var","yield","record","sealed","permits").contains(name);
     }
     private void open(Object section,Object parent,Object node,CustomJavaModel.Version version,String template)throws Throwable {
         Editor existing=node==null?null:editors.get(node);

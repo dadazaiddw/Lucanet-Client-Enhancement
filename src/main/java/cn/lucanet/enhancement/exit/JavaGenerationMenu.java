@@ -10,13 +10,12 @@ import javax.swing.border.AbstractBorder;
 import javax.swing.event.*;
 
 /** Local speed search: keys are consumed only while this editor's popup is open. */
-final class JavaGenerationMenu extends JPopupMenu implements KeyEventDispatcher {
+final class JavaGenerationMenu extends JPopupMenu {
     private static final Color TEXT=new Color(31,33,38),SELECTED=new Color(212,226,255),LINE=new Color(224,226,232);
     private final List<Command> commands=new ArrayList<>();
     private final JLabel search=new JLabel(),empty=new JLabel("No matching commands",SwingConstants.CENTER);
     private final JSeparator separator=new JSeparator();
     private String query="";
-    private boolean listening;
 
     JavaGenerationMenu(int size,Consumer<String> execute){
         setName("customJavaGenerationMenu");setOpaque(false);
@@ -35,12 +34,11 @@ final class JavaGenerationMenu extends JPopupMenu implements KeyEventDispatcher 
         empty.setForeground(new Color(119,124,136));empty.setBorder(BorderFactory.createEmptyBorder(12,8,12,8));empty.setVisible(false);add(empty);
         JavaGenerationDialog.font(this,size);
         addPopupMenuListener(new PopupMenuListener(){
-            public void popupMenuWillBecomeVisible(PopupMenuEvent event){if(!listening){KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(JavaGenerationMenu.this);listening=true;}EventQueue.invokeLater(()->{if(isVisible())select(0);});}
-            public void popupMenuWillBecomeInvisible(PopupMenuEvent event){detach();}
-            public void popupMenuCanceled(PopupMenuEvent event){detach();}
+            public void popupMenuWillBecomeVisible(PopupMenuEvent event){EventQueue.invokeLater(()->{if(isVisible())select(0);});}
+            public void popupMenuWillBecomeInvisible(PopupMenuEvent event){}
+            public void popupMenuCanceled(PopupMenuEvent event){}
         });
     }
-    private void detach(){if(listening){KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(this);listening=false;}}
     @Override protected void paintComponent(Graphics g){Graphics2D copy=(Graphics2D)g.create();copy.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON);copy.setColor(Color.WHITE);copy.fillRoundRect(0,0,getWidth(),getHeight(),14,14);copy.dispose();}
     private List<Command> visible(){List<Command> list=new ArrayList<>();for(Command item:commands)if(item.isVisible())list.add(item);return list;}
     private void select(int index){List<Command> values=visible();if(values.isEmpty()){MenuSelectionManager.defaultManager().setSelectedPath(new MenuElement[]{this});return;}Command item=values.get(Math.floorMod(index,values.size()));MenuSelectionManager.defaultManager().setSelectedPath(new MenuElement[]{this,item});}
@@ -52,7 +50,7 @@ final class JavaGenerationMenu extends JPopupMenu implements KeyEventDispatcher 
         List<Command> values=visible();empty.setVisible(values.isEmpty());separator.setVisible(values.size()>1&&values.get(values.size()-1).id.equals("override"));
         select(0);pack();revalidate();repaint();
     }
-    @Override public boolean dispatchKeyEvent(KeyEvent event){
+    boolean dispatchKeyEvent(KeyEvent event){
         if(!isVisible())return false;
         if(event.getID()==KeyEvent.KEY_TYPED&&!event.isControlDown()&&!event.isAltDown()&&!event.isMetaDown()){
             char c=event.getKeyChar();if(!Character.isISOControl(c)&&c!=KeyEvent.CHAR_UNDEFINED){filter(query+c);event.consume();return true;}

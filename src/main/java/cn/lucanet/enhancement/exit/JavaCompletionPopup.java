@@ -6,8 +6,8 @@ import java.util.*;
 import javax.swing.*;
 import javax.swing.border.*;
 
-/** Lightweight IDEA-style lookup, keeping keyboard focus in the original text component. */
-final class JavaCompletionPopup extends JPopupMenu {
+/** A non-focusable lookup window. Swing menu navigation must never take over editor keys. */
+final class JavaCompletionPopup extends JPanel {
     private static final Color BACKGROUND=new Color(250,250,252),SELECTED=new Color(224,232,248),TEXT=new Color(35,38,46),MUTED=new Color(112,118,133);
     final JList<Map<String,String>> list;
     private final JScrollPane scroll;
@@ -22,11 +22,15 @@ final class JavaCompletionPopup extends JPopupMenu {
     private int expansionGeneration;
     private JWindow expansionWindow;
     private JComponent expandedView;
-    private Object keepOpenToken;
-    private boolean keepOpenInitialized;
+    private JWindow window;
+    private Component editor;
+    private Rectangle anchor;
+    private final AWTEventListener outsidePress=event->{
+        if(event.getID()==MouseEvent.MOUSE_PRESSED&&!owns(((MouseEvent)event).getComponent()))setVisible(false);
+    };
     private String fontFamily;
     JavaCompletionPopup(JList<Map<String,String>> list) {
-        this.list=list;setFocusable(false);setOpaque(false);setLayout(new BorderLayout());
+        this.list=list;super.setVisible(false);setFocusable(false);setOpaque(false);setLayout(new BorderLayout());
         setBorder(new AbstractBorder(){
             @Override public Insets getBorderInsets(Component c){return new Insets(7,7,7,7);}
             @Override public void paintBorder(Component c,Graphics graphics,int x,int y,int w,int h){Graphics2D g=(Graphics2D)graphics.create();g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_ON);g.setColor(new Color(179,185,198));g.drawRoundRect(x,y,w-1,h-1,14,14);g.dispose();}
@@ -41,7 +45,41 @@ final class JavaCompletionPopup extends JPopupMenu {
         footer.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(1,0,0,0,new Color(224,227,234)),BorderFactory.createEmptyBorder(8,10,3,10)));
         footer.setForeground(MUTED);add(scroll,BorderLayout.CENTER);add(footer,BorderLayout.SOUTH);fontSize(FeatureSettings.DEFAULT_JAVA_FONT_SIZE);
     }
-    @Override public void setVisible(boolean visible){if(!visible)hideExpansion();super.setVisible(visible);if(visible)scheduleExpansion();}
+    void showAt(Component target,Rectangle caret,String prefix,boolean parameters){
+        Window owner=SwingUtilities.getWindowAncestor(target);
+        if(window!=null&&window.getOwner()!=owner)setVisible(false);
+        editor=target;anchor=caret;content(prefix,parameters);
+        if(window==null){
+            window=new JWindow(owner,target.getGraphicsConfiguration());window.setType(Window.Type.POPUP);
+            window.setFocusableWindowState(false);window.setAutoRequestFocus(false);window.setContentPane(this);
+            Toolkit.getDefaultToolkit().addAWTEventListener(outsidePress,AWTEvent.MOUSE_EVENT_MASK);
+        }
+        super.setVisible(true);positionWindow();window.setVisible(true);scheduleExpansion();
+    }
+    boolean owns(Component component){
+        if(component==null)return false;
+        if(SwingUtilities.isDescendingFrom(component,this)||expandedView!=null&&SwingUtilities.isDescendingFrom(component,expandedView))return true;
+        Window source=component instanceof Window?(Window)component:SwingUtilities.getWindowAncestor(component);
+        return source!=null&&(source==window||source==expansionWindow);
+    }
+    private void positionWindow(){
+        if(window==null||!editor.isShowing())return;
+        Point p=anchor.getLocation();SwingUtilities.convertPointToScreen(p,editor);
+        Dimension size=getPreferredSize();Rectangle screen=screenBounds();int y=p.y+anchor.height;
+        if(screen.contains(p)){
+            p.x=Math.max(screen.x,Math.min(p.x,screen.x+screen.width-size.width));
+            if(y+size.height>screen.y+screen.height)y=Math.max(screen.y,p.y-size.height);
+        }
+        window.setBounds(p.x,y,size.width,size.height);window.validate();
+    }
+    @Override public void setVisible(boolean visible){
+        if(!visible){
+            hideExpansion();
+            if(window!=null){Toolkit.getDefaultToolkit().removeAWTEventListener(outsidePress);window.dispose();window.getLayeredPane().remove(this);window=null;}
+            editor=null;anchor=null;
+        }
+        super.setVisible(visible);
+    }
     @Override public void removeNotify(){hideExpansion();super.removeNotify();}
     private void hideExpansion(){expansionGeneration++;expansionQueued=false;concealExpansion();if(expansionWindow!=null){expansionWindow.dispose();expansionWindow=null;}}
     private void concealExpansion(){if(expansionWindow!=null&&expansionWindow.isVisible())expansionWindow.setVisible(false);expandedView=null;}
@@ -60,7 +98,7 @@ final class JavaCompletionPopup extends JPopupMenu {
         for(Container pane:panes)pane.removeAll();rows.clear();expansions.clear();
     }
     private Rectangle screenBounds() {
-        GraphicsConfiguration config=getInvoker()==null?null:getInvoker().getGraphicsConfiguration();
+        GraphicsConfiguration config=editor==null?null:editor.getGraphicsConfiguration();
         if(config==null)return new Rectangle(0,0,1000,700);
         Rectangle bounds=new Rectangle(config.getBounds());Insets insets=Toolkit.getDefaultToolkit().getScreenInsets(config);
         bounds.x+=insets.left;bounds.y+=insets.top;bounds.width-=insets.left+insets.right;bounds.height-=insets.top+insets.bottom;return bounds;
@@ -90,10 +128,6 @@ final class JavaCompletionPopup extends JPopupMenu {
             if(e.getButton()==MouseEvent.BUTTON1&&e.getClickCount()==2){Rectangle bounds=list.getCellBounds(list.getSelectedIndex(),list.getSelectedIndex());if(bounds!=null)list.dispatchEvent(new MouseEvent(list,MouseEvent.MOUSE_CLICKED,e.getWhen(),e.getModifiersEx(),bounds.x+1,bounds.y+1,2,false,MouseEvent.BUTTON1));}
         }};
         for(Component c:new Component[]{card,row,row.symbol,row.main,row.detail})c.addMouseListener(mouse);
-        // Swing's menu mouse grabber uses an identity token installed by ComboBoxUI, rather
-        // than Boolean.TRUE. Copy it through the public client-property API, without reflection.
-        if(!keepOpenInitialized){keepOpenToken=new JComboBox<>().getClientProperty("doNotCancelPopup");keepOpenInitialized=true;}
-        keepLookupOpen(card,keepOpenToken);
         if(card.getComponent(0)==row)card.addMouseWheelListener(e->{JScrollBar bar=scroll.getVerticalScrollBar();bar.setValue(bar.getValue()+e.getWheelRotation()*bar.getUnitIncrement()*e.getScrollAmount());});
         expansions.put(value,new Expansion(maximumWidth,maximumHeight,visibleWidth,card));return card;
     }
@@ -101,10 +135,6 @@ final class JavaCompletionPopup extends JPopupMenu {
         final int width,height,visibleWidth;final JComponent view;
         Expansion(int width,int height,int visibleWidth,JComponent view){this.width=width;this.height=height;this.visibleWidth=visibleWidth;this.view=view;}
         boolean matches(int width,int height,int visibleWidth){return this.width==width&&this.height==height&&this.visibleWidth==visibleWidth;}
-    }
-    private static void keepLookupOpen(JComponent component,Object token) {
-        component.putClientProperty("doNotCancelPopup",token);
-        for(Component child:component.getComponents())if(child instanceof JComponent)keepLookupOpen((JComponent)child,token);
     }
     private void showExpansion() {
         if(!isVisible()||!list.isShowing()){concealExpansion();return;}
@@ -165,7 +195,7 @@ final class JavaCompletionPopup extends JPopupMenu {
         int height=0;
         for(int i=0;i<rows&&i<list.getModel().getSize();i++)height+=list.getCellRenderer().getListCellRendererComponent(list,list.getModel().getElementAt(i),i,false,false).getPreferredSize().height;
         height=Math.min(screenHeight-60,Math.max(fontSize+16,height)+footer.getPreferredSize().height+14);
-        setPopupSize(width,height);revalidate();repaint();
+        setPreferredSize(new Dimension(width,height));revalidate();repaint();positionWindow();
     }
     private final class Row extends JPanel implements ListCellRenderer<Map<String,String>> {
         private final JLabel symbol=new JLabel(),main=new LookupLabel(),detail=new LookupLabel();

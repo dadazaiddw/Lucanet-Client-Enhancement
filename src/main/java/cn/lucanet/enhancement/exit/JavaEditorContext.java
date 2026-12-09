@@ -19,6 +19,10 @@ final class JavaEditorContext {
     private static final ClassValue<String> BASE_CLASSPATH=new ClassValue<String>() {
         @Override protected String computeValue(Class<?> type){return classpath(type);}
     };
+    private static final ClassValue<Map<String,List<Method>>> PUBLIC_METHODS=new ClassValue<Map<String,List<Method>>>(){
+        @Override protected Map<String,List<Method>> computeValue(Class<?> type){Map<String,List<Method>> result=new HashMap<>();for(Method method:type.getMethods())result.computeIfAbsent(method.getName()+"/"+method.getParameterCount(),key->new ArrayList<>()).add(method);return result;}
+    };
+    private static final ClassValue<Map<Method,MethodHandle>> HANDLES=new ClassValue<Map<Method,MethodHandle>>(){@Override protected Map<Method,MethodHandle> computeValue(Class<?> type){return new java.util.concurrent.ConcurrentHashMap<>();}};
     final Object editor, code, context, part, sourceEditor;
     final JTextComponent unitText;
     final Map<?,?> unit;
@@ -28,6 +32,10 @@ final class JavaEditorContext {
         if(unit!=null){editor=unit.get("section");context=unit.get("context");Object owner=unit.get("owner");code=owner==null?null:CustomJavaModel.javaCode(owner);part=null;sourceEditor=null;return;}
         Object root=null,source=null;
         for(Component c=text;c!=null;c=c.getParent()) {
+            if(c.getClass().getName().equals(PACKAGE+"JavaSourceCodeEditor"))source=c;
+            if(c.getClass().getName().equals(PACKAGE+"JavaCodeEditor")){root=c;break;}
+        }
+        if(root==null&&text.getClientProperty(JavaEditorView.ORIGINAL_PARENT) instanceof Component)for(Component c=(Component)text.getClientProperty(JavaEditorView.ORIGINAL_PARENT);c!=null;c=c.getParent()){
             if(c.getClass().getName().equals(PACKAGE+"JavaSourceCodeEditor"))source=c;
             if(c.getClass().getName().equals(PACKAGE+"JavaCodeEditor")){root=c;break;}
         }
@@ -41,18 +49,26 @@ final class JavaEditorContext {
         result.put("operation",operation);result.put("text",text.getText());result.put("caret",text.getCaretPosition());
         result.put("source",unit!=null?text.getText():code==null?"":call(code,"getSourceCode"));
         if(unit!=null)result.put("compilationUnit",true);
+        else if(code!=null&&context!=null&&Set.of("complete","smart","postfix","expandTemplate").contains(operation)&&Boolean.TRUE.equals(call(editor,"isUsable")))result.put("nativeImports",true);
         result.put("part",part==null?"":call(part,"getName"));
         if(part!=null)try{result.put("partBody",call(part,"getBody"));}catch(NoSuchMethodException notMethod){}
-        if(part!=null&&part.getClass().getName().equals(PACKAGE+"LocalMethodPart")) {
-            String signature="f";try{if(part.getClass().getDeclaredMethod("e").getReturnType()==String.class)signature="e";}catch(NoSuchMethodException legacy){}
-            result.put("partSignature",declared(part,signature));
-        }
+        String signature=partSignature();if(!signature.isEmpty())result.put("partSignature",signature);
+        if(operation.equals("ide:extractMethod")&&sourceEditor!=null&&isLocalMethod())result.put("nativeMethod",true);
         Object script=script();
         result.put("sources",relatedSources(script,unit==null?null:unit.get("owner")));
         if(operation.equals("organize"))result.putAll(importState());
         addClasspath(result,script==null?text.getClass():script.getClass(),script);
         return result;
     }
+    String partSignature()throws Throwable {
+        if(!isLocalMethod())return "";
+        return methodSignature(part);
+    }
+    static String methodSignature(Object part)throws Throwable {
+        String method="f";try{if(part.getClass().getDeclaredMethod("e").getReturnType()==String.class)method="e";}catch(NoSuchMethodException legacy){}
+        return Objects.toString(declared(part,method),"");
+    }
+    boolean isLocalMethod(){return part!=null&&part.getClass().getName().equals(PACKAGE+"LocalMethodPart");}
 
     private Object script()throws Throwable {
         if(unit!=null)return call(unit.get("parent"),"getDOMRootNode");
@@ -249,11 +265,10 @@ final class JavaEditorContext {
         return null;
     }
     static Object call(Object target,String name,Object...args) throws Throwable {
-        for(Method method:target.getClass().getMethods()) {
-            if(!method.getName().equals(name)||method.getParameterCount()!=args.length)continue;
+        for(Method method:PUBLIC_METHODS.get(target.getClass()).getOrDefault(name+"/"+args.length,List.of())) {
             Class<?>[] types=method.getParameterTypes();boolean match=true;
             for(int i=0;i<types.length;i++)if(args[i]!=null&&!types[i].isInstance(args[i])&&!types[i].isPrimitive())match=false;
-            if(match)return MethodHandles.lookup().unreflect(method).bindTo(target).invokeWithArguments(args);
+            if(match){Map<Method,MethodHandle> handles=HANDLES.get(target.getClass());MethodHandle handle=handles.get(method);if(handle==null){handle=MethodHandles.lookup().unreflect(method);handles.put(method,handle);}return handle.bindTo(target).invokeWithArguments(args);}
         }
         throw new NoSuchMethodException(target.getClass().getName()+"."+name);
     }

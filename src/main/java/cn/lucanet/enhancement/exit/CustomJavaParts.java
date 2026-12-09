@@ -45,15 +45,20 @@ final class CustomJavaParts {
                     part.get("type"),part.get("name"),part.get("value")));
         }
         for (Map<String,String> part : parts.get("methods")) {
-            Object visibility = constant(loader,"Part$Visibility",part.get("visibility"));
             String body = CustomJavaFormatting.nativeBody(part.getOrDefault(FORMATTED_BODY,part.get("body")));
-            methodEdit.added.add(create(loader,PACKAGE+"LocalMethodPart",editable,visibility,part.get("type"),
-                    part.get("name"),part.get("parameters"),part.get("throws"),body));
+            methodEdit.added.add(method(loader,editable,part.get("visibility"),part.get("type"),part.get("name"),
+                    part.get("parameters"),part.get("throws"),body));
         }
         return update;
     }
 
-    private static Object constant(ClassLoader loader, String type, String name) throws Throwable {
+    static Object method(ClassLoader loader,Object editable,String visibility,String type,String name,
+            String parameters,String exceptions,String body)throws Throwable {
+        return create(loader,PACKAGE+"LocalMethodPart",editable,constant(loader,"Part$Visibility",visibility),
+                type,name,parameters,exceptions,body);
+    }
+
+    static Object constant(ClassLoader loader, String type, String name) throws Throwable {
         Class<?> enumType = Class.forName(PACKAGE+type,false,loader);
         return MethodHandles.lookup().unreflectGetter(enumType.getField(name)).invoke();
     }

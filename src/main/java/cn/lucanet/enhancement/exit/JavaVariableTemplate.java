@@ -1,6 +1,5 @@
 package cn.lucanet.enhancement.exit;
 
-import javax.lang.model.SourceVersion;
 import javax.swing.event.DocumentEvent;
 import javax.swing.text.Document;
 import javax.swing.text.JTextComponent;
@@ -25,6 +24,6 @@ final class JavaVariableTemplate {
     boolean valid(JTextComponent editor){
         if(!contains(editor)||statementEnd>document.getLength()||statementEnd<=end)return false;
         String name=editor.getText().substring(start,end);
-        return SourceVersion.isIdentifier(name)&&!SourceVersion.isKeyword(name)&&editor.getText().charAt(statementEnd-1)==';';
+        return JavaEditing.validIdentifier(name)&&editor.getText().charAt(statementEnd-1)==';';
     }
 }

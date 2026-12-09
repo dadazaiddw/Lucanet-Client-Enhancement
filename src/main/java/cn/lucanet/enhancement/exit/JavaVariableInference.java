@@ -47,6 +47,8 @@ final class JavaVariableInference {
         return row;
     }
 
+    String typeSpelling(TypeMirror type){return spell(type,false,0);}
+
     private String spell(TypeMirror type,boolean argument,int depth){
         if(type==null||depth>20)return null;
         switch(type.getKind()){
