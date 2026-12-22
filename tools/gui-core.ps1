@@ -83,6 +83,30 @@ function Get-SoftwareManagerProcesses([string]$Root) {
     return $items
 }
 
+function Assert-ClientEnhancementJar([string]$Path) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip=[IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $required=@('cn/lucanet/enhancement/exit/ExitAgent.class','cn/lucanet/enhancement/exit/NativeBridge.class',
+            'cn/lucanet/enhancement/exit/NativeTransformer.class','cn/lucanet/enhancement/internal/asm/ClassReader.class')
+        foreach($name in $required) {
+            $entry=$zip.GetEntry($name)
+            if($null -eq $entry -or $entry.Length -lt 4){throw "Incomplete enhancement JAR; missing $name"}
+        }
+        if($null -ne $zip.GetEntry('cn/lucanet/enhancement/exit/UserExitAction.class')){
+            throw 'Old callback edition detected. Build the current built-in enhancement before installing.'
+        }
+        $manifest=$zip.GetEntry('META-INF/MANIFEST.MF')
+        if($null -eq $manifest -or $manifest.Length -gt 65536){throw 'Missing or invalid Agent manifest.'}
+        $reader=[IO.StreamReader]::new($manifest.Open())
+        try { $text=$reader.ReadToEnd() } finally { $reader.Dispose() }
+        $main=(($text -replace '\r?\n ', '') -split '\r?\n\r?\n',2)[0]
+        if($main -cnotmatch '(?m)^(?i:Premain-Class): cn\.lucanet\.enhancement\.exit\.ExitAgent\r?$'){
+            throw 'Invalid Agent entry point.'
+        }
+    } finally { $zip.Dispose() }
+}
+
 function Get-ClientEnhancementStatus([string]$LucanetHome,[string]$LogDirectory='') {
     $root=Resolve-SoftwareManagerRoot $LucanetHome
     if(-not $root){throw '请选择包含 LucaNetSoftwareManager.exe 的安装目录。'}
@@ -108,8 +132,8 @@ function Get-ClientEnhancementStatus([string]$LucanetHome,[string]$LogDirectory=
             try{
                 $text=[IO.File]::ReadAllText($path)
                 $valid=$text -match '(?m)^version=2\r?$' -and $text -match '(?m)^mainClass=com/lucanet/lnswmgr_(ui|kickstart)/Main\r?$'
-                $lines=[regex]::Matches($text,'(?m)^'+[regex]::Escape($expectedLine)+'\r?$')
-                $configs += [pscustomobject]@{Path=$path;Enabled=($lines.Count -eq 1);Valid=$valid}
+                $lines=[regex]::Matches($text,'(?im)^'+[regex]::Escape($expectedLine)+'\r?$')
+                $configs += [pscustomobject]@{Path=$path;Enabled=($lines.Count -gt 0);Valid=($valid -and $lines.Count -le 1)}
                 if(-not $valid){$problems+='发现不支持的启动配置：'+$path}
                 if($lines.Count -gt 1){$problems+='启动配置中有重复的增强参数：'+$path}
             }catch{$problems+='无法读取启动配置：'+$path}
@@ -120,13 +144,12 @@ function Get-ClientEnhancementStatus([string]$LucanetHome,[string]$LogDirectory=
     $installedValid=$false;$current=$false
     if(Test-Path -LiteralPath $installedJar -PathType Leaf){
         try{
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $zip=[IO.Compression.ZipFile]::OpenRead($effectiveJar)
-            try{
-                $required=@('cn/lucanet/enhancement/exit/ExitAgent.class','cn/lucanet/enhancement/exit/NativeBridge.class','cn/lucanet/enhancement/exit/NativeTransformer.class','cn/lucanet/enhancement/internal/asm/ClassReader.class')
-                $installedValid=@($required|Where-Object {$null -eq $zip.GetEntry($_)}).Count -eq 0
-            }finally{$zip.Dispose()}
-            if($installedValid -and $problems.Count -eq 0 -and (Test-Path -LiteralPath $sourceJar)){$current=(Get-ClientEnhancementHash $effectiveJar) -eq (Get-ClientEnhancementHash $sourceJar)}
+            Assert-ClientEnhancementJar $installedJar
+            if($effectiveJar -ine $installedJar){Assert-ClientEnhancementJar $effectiveJar}
+            $installedValid=$true
+            if($enabled -gt 0 -and $enabled -eq $configs.Count -and $problems.Count -eq 0 -and (Test-Path -LiteralPath $sourceJar)){
+                $current=(Get-ClientEnhancementHash $effectiveJar) -eq (Get-ClientEnhancementHash $sourceJar)
+            }
         }catch{$problems+='已安装的增强包无法读取或已损坏。'}
     }
     $state=if($enabled -eq 0){'not-installed'}elseif($enabled -eq $configs.Count -and $installedValid -and $problems.Count -eq 0){'installed'}else{'partial'}

@@ -72,36 +72,30 @@ foreach ($release in $roots) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         Assert-InstallationPath $path
         $bytes = [IO.File]::ReadAllBytes($path)
-        $text = $utf8.GetString($bytes)
+        $decoded = $utf8.GetString($bytes)
+        $text = $decoded.TrimStart([char]0xFEFF)
+        $bom = $decoded.Substring(0,$decoded.Length-$text.Length)
         if ($text -notmatch '(?m)^version=2\r?$' -or $text -notmatch '(?m)^mainClass=com/lucanet/lnswmgr_(ui|kickstart)/Main\r?$') {
             throw "Unsupported native configuration: $path"
         }
         $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
         # 只移除本安装目录中本增强专用路径的参数，保留其他 Agent 和所有原生配置。
-        $pattern = '(?m)^' + [regex]::Escape($agentLine) + '(?:\r?\n|$)'
+        $pattern = '(?im)^' + [regex]::Escape($agentLine) + '(?:\r?\n|$)'
         $clean = [regex]::Replace($text, $pattern, '')
-        $updated = if ($Uninstall) { $clean } else { $clean + $(if ($clean.EndsWith("`n")) { '' } else { $newline }) + $agentLine + $newline }
-        $enabled = [regex]::IsMatch($text, '(?m)^' + [regex]::Escape($agentLine) + '\r?$')
-        $plans += [pscustomobject]@{Path=$path;Relative=$release.Name + '\' + $name;Before=$bytes;After=$utf8.GetBytes($updated);Enabled=$enabled}
+        $updated = $clean
+        if (-not $Uninstall) {
+            # Insert before an unterminated last line so uninstall restores its exact bytes.
+            $insertAt = $clean.LastIndexOf([char]10) + 1
+            $updated = $clean.Insert($insertAt, $agentLine + $newline)
+        }
+        $plans += [pscustomobject]@{Path=$path;Relative=$release.Name + '\' + $name;Before=$bytes;After=$utf8.GetBytes($bom+$updated)}
     }
 }
 if ($plans.Count -eq 0) { throw 'No supported Software Manager/KickStart native launch configuration found.' }
 if (-not $Uninstall -and -not (Test-Path -LiteralPath $sourceJar -PathType Leaf)) { throw '交付包缺少 dist/client-enhancement.jar，请重新完整解压运行包。' }
-if (-not $Uninstall) {
-    # JVM 会在启动期读取 Agent。安装前检查完整包，避免把缺类/未打包的 JAR 写入原启动配置。
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $sourceArchive = [IO.Compression.ZipFile]::OpenRead($sourceJar)
-    try {
-        foreach ($entry in @('cn/lucanet/enhancement/exit/ExitAgent.class','cn/lucanet/enhancement/exit/NativeBridge.class','cn/lucanet/enhancement/exit/NativeTransformer.class','cn/lucanet/enhancement/internal/asm/ClassReader.class')) {
-            if ($null -eq $sourceArchive.GetEntry($entry)) { throw "Incomplete enhancement JAR; missing $entry" }
-        }
-        if ($null -ne $sourceArchive.GetEntry('cn/lucanet/enhancement/exit/UserExitAction.class')) {
-            throw 'Old callback edition detected. Build the current built-in enhancement before installing.'
-        }
-    } finally { $sourceArchive.Dispose() }
-}
 # 配置不会动态重新注入已运行的 JVM。仅在对应安装的 Manager/客户端关闭时安装。
 . (Join-Path $PSScriptRoot 'tools\gui-core.ps1')
+if (-not $Uninstall) { Assert-ClientEnhancementJar $sourceJar }
 $active = @(Get-SoftwareManagerProcesses $installRoot)
 if ($active.Count -gt 0) {
     $runningNames = ($active | ForEach-Object { $_.Name + ' (PID ' + $_.Id + ')' }) -join ', '
@@ -112,8 +106,10 @@ New-Item -ItemType Directory -Path $extensionRoot -Force | Out-Null
 $backupRoot = Join-Path $extensionRoot ('backups\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N'))
 Assert-InstallationPath $backupRoot
 New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
-$oldJar = if (Test-Path -LiteralPath $installedJar) { [IO.File]::ReadAllBytes($installedJar) } else { $null }
-$oldPointer = if (Test-Path -LiteralPath $activePointer) { [IO.File]::ReadAllBytes($activePointer) } else { $null }
+$oldJar = $null
+$oldPointer = $null
+if (Test-Path -LiteralPath $installedJar) { $oldJar = [IO.File]::ReadAllBytes($installedJar) }
+if (Test-Path -LiteralPath $activePointer) { $oldPointer = [IO.File]::ReadAllBytes($activePointer) }
 foreach ($plan in $plans) {
     $backup = Join-Path $backupRoot $plan.Relative
     Assert-InstallationPath $backup
@@ -123,11 +119,17 @@ foreach ($plan in $plans) {
 if ($null -ne $oldJar) { [IO.File]::WriteAllBytes((Join-Path $backupRoot 'previous-agent.jar'), $oldJar) }
 if ($null -ne $oldPointer) { [IO.File]::WriteAllBytes((Join-Path $backupRoot 'previous-active.properties'), $oldPointer) }
 $changed = @()
+$jarWritten = $false
+$pointerRemoved = $false
 try {
     if (-not $Uninstall) {
         Write-Atomic $installedJar ([IO.File]::ReadAllBytes($sourceJar))
+        $jarWritten = $true
         Assert-InstallationPath $activePointer
-        if (Test-Path -LiteralPath $activePointer) { Remove-Item -LiteralPath $activePointer -Force }
+        if ($null -ne $oldPointer) {
+            Remove-Item -LiteralPath $activePointer -Force
+            $pointerRemoved = $true
+        }
     }
     foreach ($plan in $plans) {
         Write-Atomic $plan.Path $plan.After
@@ -137,8 +139,11 @@ try {
     Write-Atomic (Join-Path $extensionRoot 'status.json') ($utf8.GetBytes(($status | ConvertTo-Json -Depth 4)))
 } catch {
     foreach ($plan in $changed) { Write-Atomic $plan.Path $plan.Before }
-    if ($null -ne $oldJar -and -not $Uninstall) { Write-Atomic $installedJar $oldJar }
-    if ($null -ne $oldPointer -and -not $Uninstall) { Write-Atomic $activePointer $oldPointer }
+    if ($jarWritten) {
+        if ($null -ne $oldJar) { Write-Atomic $installedJar $oldJar }
+        else { Remove-Item -LiteralPath $installedJar -Force }
+    }
+    if ($pointerRemoved) { Write-Atomic $activePointer $oldPointer }
     throw
 }
 if ($Uninstall) { Write-Host 'Disabled. Original Software Manager entry no longer loads the enhancement. Backups and inert JAR retained.' }

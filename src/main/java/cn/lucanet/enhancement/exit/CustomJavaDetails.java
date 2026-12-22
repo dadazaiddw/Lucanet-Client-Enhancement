@@ -17,7 +17,7 @@ final class CustomJavaDetails {
             Object owner=CustomJavaModel.field(code,"com.lucanet.common.dom.script.elements.ScriptElement");
             if(!CustomJavaModel.isClass(owner))return false;
             Map<String,String> data=CustomJavaModel.attributes(owner).get(CustomJavaModel.ATTRIBUTE);
-            if(data==null||!data.containsKey("source"))return false;
+            if(data==null||!data.containsKey("source")||CustomJavaModel.useNativeStructure(data))return false;
             CustomJavaModel.Version version=CustomJavaModel.version(code,data);
             if(!version.editableAsSource())return false;
             JComponent panel=(JComponent)value;
@@ -46,7 +46,9 @@ final class CustomJavaDetails {
     static List<String> renameError(Object controller) {
         try {
             Object node=CustomJavaModel.field(controller,CustomJavaModel.CLASS);
-            if(CustomJavaModel.storedSource(node)!=null)return List.of("请双击 Class 节点，在完整源码窗口修改类型名称并保存。");
+            Map<String,String> data=CustomJavaModel.attributes(node).get(CustomJavaModel.ATTRIBUTE);
+            if(data!=null&&data.containsKey("source")&&!CustomJavaModel.useNativeStructure(data))
+                return List.of("请双击 Class 节点，在完整源码窗口修改类型名称并保存。");
         }catch(Throwable failure){EnhancementLog.error("CUSTOM_JAVA_RENAME_CHECK_FAILED",failure);}
         return null;
     }

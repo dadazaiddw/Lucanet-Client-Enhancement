@@ -20,6 +20,7 @@ final class NativeTransformer implements ClassFileTransformer {
     private static final String RESULT = "ln/ui_x/dialog/result/ResultMap";
     private static final String KEY = DIALOG + "$Key";
     private static final String LINK = "com/lucanet/assembly/summa/client/SummaClient$a";
+    private static final String DESKTOP = "java/awt/Desktop";
     private static final String PANEL = "com/lucanet/lisa/widgets/processlogger/ui/ProcessLoggerExecutionPanel";
     private static final String BUTTON = "com/lucanet/lisa/widgets/LNButton";
     private static final String SWING = "javax/swing/JComponent";
@@ -48,9 +49,9 @@ final class NativeTransformer implements ClassFileTransformer {
     NativeTransformer(Instrumentation instrumentation) { this.instrumentation = instrumentation; }
 
     static boolean isTarget(String name) {
-        return APPLICATION.equals(name) || CONFIG.equals(name) || DIALOG.equals(name) || LINK.equals(name) || PANEL.equals(name)
+        return APPLICATION.equals(name) || CONFIG.equals(name) || DIALOG.equals(name) || LINK.equals(name) || DESKTOP.equals(name) || PANEL.equals(name)
                 || SCRIPT_GENERAL.equals(name) || EXPLORER_INTERACTION.equals(name) || SceneDialogStyle.CREATOR.equals(name) || JavaEditorAssist.SOURCE.equals(name)
-                || CustomJavaTransformer.CODE.equals(name) || CustomJavaTransformer.INTERACTION.equals(name) || CustomJavaTransformer.EDITOR.equals(name) || CustomJavaTransformer.RENAME.equals(name);
+                || (name!=null&&name.startsWith("com/lucanet/common/dom/")&&CustomJavaTransformer.target(name));
     }
 
     @Override
@@ -63,9 +64,11 @@ final class NativeTransformer implements ClassFileTransformer {
                 if(!NativeBridge.isDesktopClient(loader))return null;
                 CustomJavaTransformer.openAccess(instrumentation,module);
                 byte[] result=CustomJavaTransformer.transform(name,bytes);
+                // Saved definitions remain compiler input even while editing assistance is off.
                 javax.swing.UIManager.put(CustomJavaModel.SOURCE_HANDLER,(java.util.function.Function<Object,String>)CustomJavaModel::sourceForCode);
-                javax.swing.UIManager.put(CustomJavaDetails.HANDLER,(java.util.function.Predicate<Object>)CustomJavaDetails::show);
-                javax.swing.UIManager.put(CustomJavaDetails.RENAME,(java.util.function.Function<Object,java.util.List<String>>)CustomJavaDetails::renameError);
+                javax.swing.UIManager.put(BeanModelMenu.KEY,(java.util.function.BiConsumer<Object,Object[]>)BeanModelMenu::append);
+                javax.swing.UIManager.put(CustomJavaDetails.HANDLER,(java.util.function.Predicate<Object>)element->CustomJavaTypes.isEnabled()&&CustomJavaDetails.show(element));
+                javax.swing.UIManager.put(CustomJavaDetails.RENAME,(java.util.function.Function<Object,java.util.List<String>>)controller->CustomJavaTypes.isEnabled()?CustomJavaDetails.renameError(controller):null);
                 CustomJavaTypes.ensureInstalled(()->JavaEditorAssist.isCurrent(this));
                 JavaEditorAssist.ensureInstalled(()->JavaEditorAssist.isCurrent(this));
                 EnhancementLog.info("CUSTOM_JAVA_HOOK_READY: "+name);return result;
@@ -118,11 +121,13 @@ final class NativeTransformer implements ClassFileTransformer {
                     // 2311 / 2505 已核实：此私有方法仅由登录完成后的外部链接监听器在 EDT 上调用。
                     boolean link = LINK.equals(name) && method.equals("a") && descriptor.equals("(Ljava/lang/String;)V")
                             && (access & Opcodes.ACC_PRIVATE) != 0 && (access & Opcodes.ACC_STATIC) == 0;
+                    boolean desktopBrowse = DESKTOP.equals(name) && method.equals("browse") && descriptor.equals("(Ljava/net/URI;)V")
+                            && (access & Opcodes.ACC_STATIC) == 0;
                     boolean scriptState = PANEL.equals(name) && method.equals("a") && descriptor.equals(STATE_DESCRIPTOR);
                     boolean scriptTask = PANEL.equals(name) && method.equals("setProcessLoggerTask") && descriptor.equals(TASK_DESCRIPTOR);
                     boolean scriptGeneral=SCRIPT_GENERAL.equals(name) && method.equals("initGeneralPanel") && descriptor.equals("(Lcom/lucanet/lisa/applicationframe/section/detailpanel/DPSectionModel;)V");
                     boolean scriptDoubleClick=EXPLORER_INTERACTION.equals(name) && method.equals("userInteracted") && descriptor.equals("(L"+TREE_EVENT+";)V");
-                    if (!stop && !config && !dialog && !link && !scriptState && !scriptTask && !scriptGeneral && !scriptDoubleClick) { return original; }
+                    if (!stop && !config && !dialog && !link && !desktopBrowse && !scriptState && !scriptTask && !scriptGeneral && !scriptDoubleClick) { return original; }
                     count[0]++;
                     return new MethodVisitor(Opcodes.ASM9, original) {
                         @Override
@@ -145,6 +150,14 @@ final class NativeTransformer implements ClassFileTransformer {
                                 super.visitMethodInsn(Opcodes.INVOKEINTERFACE,"java/util/function/BiPredicate","test","(Ljava/lang/Object;Ljava/lang/Object;)Z",true);
                                 super.visitJumpInsn(Opcodes.IFEQ,unchanged);
                                 super.visitVarInsn(Opcodes.ALOAD,1);super.visitMethodInsn(Opcodes.INVOKEVIRTUAL,TREE_EVENT,"consume","()V",false);
+                                super.visitInsn(Opcodes.RETURN);
+                                super.visitLabel(unchanged);super.visitFrame(Opcodes.F_SAME,0,null,0,null);
+                            }
+                            if(desktopBrowse){
+                                Label unchanged=new Label();
+                                super.visitVarInsn(Opcodes.ALOAD,1);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC,BRIDGE,"openDesktopLink","(Ljava/net/URI;)Z",false);
+                                super.visitJumpInsn(Opcodes.IFEQ,unchanged);
                                 super.visitInsn(Opcodes.RETURN);
                                 super.visitLabel(unchanged);super.visitFrame(Opcodes.F_SAME,0,null,0,null);
                             }

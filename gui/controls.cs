@@ -83,7 +83,7 @@ internal class SettingToggle : CheckBox {
             float pad = 3F * scale;
             var track = new RectangleF(pad, pad, Math.Max(1F, Width - pad * 2), Math.Max(1F, Height - pad * 2));
             Color color = !Enabled ? (Checked ? Color.FromArgb(200, 182, 219) : Color.FromArgb(220, 225, 231))
-                : Checked ? (pressed ? Color.FromArgb(120, 47, 182) : hovered ? Color.FromArgb(137, 59, 201) : Color.FromArgb(149, 71, 211))
+                : Checked ? (pressed ? Color.FromArgb(120, 47, 182) : hovered ? Color.FromArgb(137, 59, 201) : ModernPaint.Purple)
                 : pressed ? Color.FromArgb(135, 148, 163) : hovered ? Color.FromArgb(158, 171, 186) : Color.FromArgb(176, 186, 197);
             using (var path = Capsule(track)) using (var brush = new SolidBrush(color)) e.Graphics.FillPath(brush, path);
 
@@ -95,7 +95,7 @@ internal class SettingToggle : CheckBox {
             // 焦点使用轨道外侧的细圆角描边，仅键盘导航时显示，不再画矩形虚线框。
             if (Enabled && Focused && ShowFocusCues) {
                 var focus = track; focus.Inflate(1.5F * scale, 1.5F * scale);
-                using (var path = Capsule(focus)) using (var pen = new Pen(Color.FromArgb(149, 71, 211), Math.Max(1F, scale)))
+                using (var path = Capsule(focus)) using (var pen = new Pen(ModernPaint.Purple, Math.Max(1F, scale)))
                     e.Graphics.DrawPath(pen, path);
             }
         } finally { e.Graphics.Restore(state); }
@@ -128,8 +128,108 @@ internal class SettingToggle : CheckBox {
     protected override void OnParentBackColorChanged(EventArgs e) { base.OnParentBackColorChanged(e); Invalidate(); }
 }
 
+// 现代化外观：圆角卡片与圆角按钮的共用绘制，仅改变外观，不影响布局。
+internal static class ModernPaint {
+    internal static readonly Color Border = Color.FromArgb(228, 232, 238);
+    internal static readonly Color Purple = Color.FromArgb(149, 71, 211);
+    internal static GraphicsPath Round(RectangleF r, float radius) {
+        var path = new GraphicsPath();
+        float d = Math.Max(1F, Math.Min(radius * 2, Math.Min(r.Width, r.Height)));
+        path.AddArc(r.Left, r.Top, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure(); return path;
+    }
+    internal static Color ParentColor(Control control) {
+        for (Control parent = control.Parent; parent != null; parent = parent.Parent)
+            if (parent.BackColor.A == 255) return parent.BackColor;
+        return SystemColors.Control;
+    }
+    // 卡片保持白色背景（子控件继承白底），圆角外侧用父容器颜色补齐。
+    internal static void MakeCard(Control card, float radius = 8F) {
+        card.BackColor = Color.White;
+        card.Paint += delegate(object sender, PaintEventArgs e) {
+            var g = e.Graphics;
+            using (var outside = new SolidBrush(ParentColor(card))) g.FillRectangle(outside, card.ClientRectangle);
+            GraphicsState state = g.Save();
+            try {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                float scale = g.DpiX / 96F;
+                var bounds = new RectangleF(0.5F, 0.5F, Math.Max(1F, card.Width - 1F), Math.Max(1F, card.Height - 1F));
+                using (var path = Round(bounds, radius * scale)) using (var fill = new SolidBrush(Color.White)) using (var pen = new Pen(Border, 1F)) {
+                    g.FillPath(fill, path); g.DrawPath(pen, path);
+                }
+            } finally { g.Restore(state); }
+        };
+        card.Resize += delegate { card.Invalidate(); };
+    }
+}
+
+// 圆角按钮：保留 Button 的点击、键盘与辅助功能语义，仅自绘外观。
+internal sealed class ModernButton : Button {
+    private bool hovered, pressed;
+    internal bool Primary { get; set; }
+    internal bool Sidebar { get; set; }
+    internal bool SelectedPage { get; set; }
+    internal ModernButton() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0; UseVisualStyleBackColor = false; Cursor = Cursors.Hand;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        using (var outside = new SolidBrush(ModernPaint.ParentColor(this))) g.FillRectangle(outside, ClientRectangle);
+        GraphicsState state = g.Save();
+        try {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float scale = g.DpiX / 96F;
+            Color fill, border, text;
+            if (Sidebar) {
+                fill = SelectedPage ? ModernPaint.Purple : pressed ? Color.FromArgb(32, 73, 90) : hovered ? FlatAppearance.MouseOverBackColor : BackColor;
+                border = fill; text = ForeColor;
+            } else if (Primary) {
+                fill = !Enabled ? Color.FromArgb(229, 219, 239) : pressed ? Color.FromArgb(120, 47, 182) : hovered ? Color.FromArgb(137, 59, 201) : ModernPaint.Purple;
+                border = fill; text = Enabled ? Color.White : Color.FromArgb(109, 88, 131);
+            } else {
+                fill = !Enabled ? Color.FromArgb(247, 248, 250) : pressed ? Color.FromArgb(236, 226, 248) : hovered ? Color.FromArgb(246, 240, 253) : Color.White;
+                border = !Enabled ? Color.FromArgb(232, 236, 241) : hovered || pressed ? Color.FromArgb(203, 178, 232) : Color.FromArgb(214, 221, 229);
+                text = Enabled ? ForeColor : Color.FromArgb(113, 125, 138);
+            }
+            var bounds = new RectangleF(0.5F, 0.5F, Math.Max(1F, Width - 1F), Math.Max(1F, Height - 1F));
+            if (Sidebar) bounds.Inflate(0, -2F * scale);
+            using (var path = ModernPaint.Round(bounds, 8F * scale)) using (var brush = new SolidBrush(fill)) using (var pen = new Pen(border, 1F)) {
+                g.FillPath(brush, path); g.DrawPath(pen, path);
+            }
+            if (SelectedPage) {
+                using (var indicator = ModernPaint.Round(new RectangleF(6 * scale, Height / 4F, 3 * scale, Height / 2F), 1.5F * scale))
+                    g.FillPath(Brushes.White, indicator);
+            }
+            if (Enabled && Focused && ShowFocusCues) {
+                var focus = bounds; focus.Inflate(-2.5F * scale, -2.5F * scale);
+                using (var path = ModernPaint.Round(focus, 6F * scale)) using (var pen = new Pen(Primary || Sidebar ? Color.FromArgb(225, 205, 246) : ModernPaint.Purple, Math.Max(1F, scale)))
+                    g.DrawPath(pen, path);
+            }
+            var label = new Rectangle(Padding.Left, Padding.Top, Math.Max(1, Width - Padding.Horizontal), Math.Max(1, Height - Padding.Vertical));
+            var align = Sidebar ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter;
+            TextRenderer.DrawText(g, Text, Font, label, text, align | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        } finally { g.Restore(state); }
+    }
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; pressed = false; Invalidate(); }
+    protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (e.Button == MouseButtons.Left && Enabled) pressed = true; Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); pressed = false; Invalidate(); }
+    protected override void OnKeyDown(KeyEventArgs e) { base.OnKeyDown(e); if (e.KeyCode == Keys.Space) { pressed = true; Invalidate(); } }
+    protected override void OnKeyUp(KeyEventArgs e) { base.OnKeyUp(e); pressed = false; Invalidate(); }
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (!Capture) { pressed = false; Invalidate(); } }
+    protected override void OnChangeUICues(UICuesEventArgs e) { base.OnChangeUICues(e); Invalidate(); }
+    protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); if (!Enabled) { hovered = false; pressed = false; } Invalidate(); }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); pressed = false; Invalidate(); }
+    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+    protected override void OnForeColorChanged(EventArgs e) { base.OnForeColorChanged(e); Invalidate(); }
+}
+
 internal sealed class AppMark : Control {
-    private readonly Icon clientIcon = ClientIcon.Load();
     internal AppMark() {
         Size = new Size(72,72);
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -141,9 +241,27 @@ internal sealed class AppMark : Control {
     }
     protected override void OnPaint(PaintEventArgs e) {
         int edge = Math.Min(ClientSize.Width, ClientSize.Height);
-        e.Graphics.DrawIcon(clientIcon, new Rectangle((ClientSize.Width-edge)/2, (ClientSize.Height-edge)/2, edge, edge));
+        if (edge == 0) return;
+        var graphics = e.Graphics;
+        var state = graphics.Save();
+        try {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.TranslateTransform(ClientSize.Width / 2F, ClientSize.Height / 2F);
+            graphics.ScaleTransform(edge / 32F, edge / 32F);
+            using (var corner = new GraphicsPath())
+            using (var blue = new SolidBrush(Color.FromArgb(0, 42, 66)))
+            using (var violet = new SolidBrush(Color.FromArgb(151, 40, 255))) {
+                corner.AddLine(-13.5F, -12.5F, -6F, -12.5F);
+                corner.AddLine(-6F, 4.5F, 3F, 4.5F);
+                corner.AddLine(3F, 12.5F, -7.5F, 12.5F);
+                corner.AddArc(-13.5F, 0.5F, 12F, 12F, 90, 90);
+                corner.CloseFigure();
+                graphics.FillPath(blue, corner);
+                graphics.RotateTransform(180);
+                graphics.FillPath(violet, corner);
+            }
+        } finally { graphics.Restore(state); }
     }
-    protected override void Dispose(bool disposing) { if (disposing) clientIcon.Dispose(); base.Dispose(disposing); }
 }
 
 internal static class ClientIcon {

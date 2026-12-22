@@ -10,7 +10,8 @@ internal sealed partial class EnhancementForm {
     private Panel pageHost, workspacePage, settingsPage, applicationPage, featurePage, codePage;
     private Panel navigationShell;
     private TableLayoutPanel sidebar;
-    private Button workspaceNav, settingsNav, applicationNav, featureNav, codeNav;
+    private Button workspaceNav, settingsNav;
+    private ModernButton applicationNav, featureNav, codeNav;
     private Label pageTitle, updateStatus, lastUpdateLabel;
     private Button checkUpdatesButton, downloadUpdateButton, openUpdateButton;
     private TableLayoutPanel updateActionRow;
@@ -21,8 +22,6 @@ internal sealed partial class EnhancementForm {
     private CheckBox scriptDoubleClick;
     private CheckBox nativeSceneDialogFrame;
     private bool restoringSceneDialogFrame;
-    private CheckBox customJavaTypes;
-    private bool restoringCustomJavaTypes;
     private CheckBox javaEditorAssist;
     private bool restoringJavaEditorAssist;
     private NumericUpDown javaCompletionFontSize;
@@ -45,7 +44,13 @@ internal sealed partial class EnhancementForm {
         sidebar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         foreach(int height in new[]{44,22,44,8,44,8,44}) sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
         sidebar.RowStyles.Add(new RowStyle(SizeType.Percent,100)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,44)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,30));
-        workspaceNav=NavigationButton("返回工作区","workspaceNavigation",true);workspaceNav.Click+=delegate{Navigate("workspace");};
+        workspaceNav=new NavigationIconButton(NavigationGlyph.Back) {
+            Name="workspaceNavigation",Text="返回工作区",AccessibleName="返回工作区",TextAlign=ContentAlignment.MiddleLeft,
+            Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat,ForeColor=Color.FromArgb(215,227,234),BackColor=Navy,
+            Cursor=Cursors.Hand,Padding=new Padding(38,0,0,0),Margin=new Padding(0),Font=new Font(Font.FontFamily,10)
+        };
+        workspaceNav.FlatAppearance.BorderSize=0;workspaceNav.FlatAppearance.MouseOverBackColor=Color.FromArgb(14,58,77);
+        workspaceNav.Click+=delegate{Navigate("workspace");};
         applicationNav=NavigationButton("应用","applicationNavigation");applicationNav.Click+=delegate{Navigate("application");};
         featureNav=NavigationButton("界面","featureNavigation");featureNav.Click+=delegate{Navigate("features");};
         codeNav=NavigationButton("代码","codeNavigation");codeNav.Click+=delegate{Navigate("code");};
@@ -58,7 +63,7 @@ internal sealed partial class EnhancementForm {
         shell.Controls.Add(main);shell.Controls.Add(sidebar);
         var header=new TableLayoutPanel { Name="pageHeader",Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,BackColor=Color.White,Margin=new Padding(0) };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));header.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-        pageTitle=new Label { Name="pageTitle",Text="工作区",Dock=DockStyle.Fill,Padding=new Padding(24,18,0,0),Font=new Font(Font.FontFamily,16,FontStyle.Bold),BackColor=Color.White,ForeColor=Navy,Margin=new Padding(0) };
+        pageTitle=new Label { Name="pageTitle",Text="工作区",Dock=DockStyle.Fill,Padding=new Padding(24,0,0,0),TextAlign=ContentAlignment.MiddleLeft,Font=new Font(Font.FontFamily,16,FontStyle.Bold),BackColor=Color.White,ForeColor=Navy,Margin=new Padding(0) };
         settingsNav=new NavigationIconButton(NavigationGlyph.Settings) { Name="settingsNavigation",AccessibleName="设置",Size=new Size(44,44),Anchor=AnchorStyles.Right,
             Margin=new Padding(0,9,24,9),FlatStyle=FlatStyle.Flat,BackColor=Color.White,ForeColor=Navy,Cursor=Cursors.Hand };
         settingsNav.FlatAppearance.BorderSize=0;settingsNav.FlatAppearance.MouseOverBackColor=Color.FromArgb(245,238,252);
@@ -76,11 +81,21 @@ internal sealed partial class EnhancementForm {
         };
     }
 
-    private Button NavigationButton(string text,string name,bool back=false) {
-        Button b=back?(Button)new NavigationIconButton(NavigationGlyph.Back):new Button();
-        b.Name=name;b.Text=text;b.AccessibleName=text;b.TextAlign=ContentAlignment.MiddleLeft;b.Dock=DockStyle.Fill;b.FlatStyle=FlatStyle.Flat;
-        b.ForeColor=Color.FromArgb(215,227,234);b.BackColor=Navy;b.Cursor=Cursors.Hand;b.Padding=new Padding(back?38:13,0,0,0);b.Margin=new Padding(0);b.Font=new Font(Font.FontFamily,10);
-        b.FlatAppearance.BorderSize=0;b.FlatAppearance.MouseOverBackColor=Color.FromArgb(22,65,82);return b;
+    private ModernButton NavigationButton(string text,string name) {
+        var button=new ModernButton {
+            Sidebar=true,Name=name,Text=text,AccessibleName=text,TextAlign=ContentAlignment.MiddleLeft,Dock=DockStyle.Fill,
+            ForeColor=Color.FromArgb(215,227,234),BackColor=Navy,Padding=new Padding(16,0,0,0),
+            Margin=new Padding(0),Font=new Font(Font.FontFamily,10)
+        };
+        button.FlatAppearance.MouseOverBackColor=Color.FromArgb(14,58,77);
+        return button;
+    }
+
+    private static void StyleNavigation(ModernButton button,bool selected){
+        button.SelectedPage=selected;
+        button.ForeColor=selected?Color.White:Color.FromArgb(215,227,234);
+        button.AccessibleDescription=selected?"当前页面":null;
+        button.Invalidate();
     }
 
     internal void Navigate(string page) {
@@ -117,22 +132,27 @@ internal sealed partial class EnhancementForm {
     private void BuildWorkspace() {
         var content=new TableLayoutPanel { Dock=DockStyle.Top,AutoSize=true,ColumnCount=1,RowCount=5,Margin=new Padding(0) };
         content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-        foreach(int height in new[]{114,152,56,56,44})content.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
+        foreach(int height in new[]{130,148,54,54,44})content.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
         workspacePage.Controls.Add(content);
-        var pathBox=new TableLayoutPanel { Dock=DockStyle.Fill,ColumnCount=4,RowCount=3,BackColor=Color.White,Padding=new Padding(16,12,16,10),Margin=new Padding(0,0,0,14) };
+        var pathBox=new TableLayoutPanel { Dock=DockStyle.Fill,ColumnCount=4,RowCount=3,BackColor=Color.White,Padding=new Padding(18,14,18,12),Margin=new Padding(0,0,0,14) };
+        ModernPaint.MakeCard(pathBox);
         pathBox.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));foreach(int width in new[]{82,92,92})pathBox.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,width));
-        foreach(int height in new[]{24,34,20})pathBox.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
-        var title=new Label { Text="Lucanet.Software Manager 安装目录",ForeColor=Navy,Font=new Font(Font,FontStyle.Bold),AutoSize=true };
+        foreach(int height in new[]{26,38,26})pathBox.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
+        var title=new Label { Text="Lucanet.Software Manager 安装目录",ForeColor=Navy,Font=new Font(Font.FontFamily,10,FontStyle.Bold),AutoSize=true,Margin=new Padding(0) };
         pathBox.Controls.Add(title,0,0);pathBox.SetColumnSpan(title,4);
-        directories=new ComboBox { Name="installationDirectory",Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDown,Font=new Font(Font.FontFamily,10),Margin=new Padding(0,3,10,0),AccessibleName="Lucanet 安装目录" };
+        directories=new ComboBox { Name="installationDirectory",Anchor=AnchorStyles.Left|AnchorStyles.Right,DropDownStyle=ComboBoxStyle.DropDown,Font=new Font(Font.FontFamily,10),Margin=new Padding(0,0,10,0),AccessibleName="Lucanet 安装目录" };
         directories.TextChanged+=delegate{if(foregroundBusy||closing)return;requestGeneration++;status=null;lastCheckedRoot="";ResetCards();UpdateButtons();};
         directories.SelectionChangeCommitted+=async delegate{if(!foregroundBusy)await RefreshStatusAsync(false);};
         directories.KeyDown+=async delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;await RefreshStatusAsync(false);}};
         browseButton=MakeButton("浏览…",false,76);browseButton.Click+=async delegate{await BrowseAsync();};
         discoverButton=MakeButton("自动识别",false,86);discoverButton.Click+=async delegate{await DiscoverAsync();};
         checkButton=MakeButton("检查状态",false,86);checkButton.Click+=async delegate{await RefreshStatusAsync(false);};
+        foreach(var button in new[]{browseButton,discoverButton,checkButton}) {
+            button.Anchor=AnchorStyles.Left|AnchorStyles.Right;
+            button.Margin=new Padding(0,0,button==checkButton?0:8,0);
+        }
         pathBox.Controls.Add(directories,0,1);pathBox.Controls.Add(browseButton,1,1);pathBox.Controls.Add(discoverButton,2,1);pathBox.Controls.Add(checkButton,3,1);
-        selectionSource=new Label { Text="选择安装目录，或点击“自动识别”。",AutoSize=true,ForeColor=Muted,Margin=new Padding(0,3,0,0) };
+        selectionSource=new Label { Text="选择安装目录，或点击“自动识别”。",AutoSize=true,ForeColor=Muted,Margin=new Padding(0,6,0,0) };
         pathBox.Controls.Add(selectionSource,0,2);pathBox.SetColumnSpan(selectionSource,4);content.Controls.Add(pathBox,0,0);
 
         var cards=new TableLayoutPanel { Dock=DockStyle.Fill,ColumnCount=3,RowCount=1,Margin=new Padding(0,0,0,16) };
@@ -160,7 +180,7 @@ internal sealed partial class EnhancementForm {
         var reset=NavigationButton("恢复默认设置","resetFeatureSettings");
         tips.SetToolTip(reset,"恢复功能及状态刷新默认值，保留更新设置。");
         reset.Click += delegate { autoRefresh.Checked = true; refreshSeconds.Value = 8; linksInNewWindow.Checked = true;
-            customJavaTypes.Checked=false;javaEditorAssist.Checked=true;javaCompletionFontSize.Value=FeatureSettingsStore.DefaultJavaFontSize;nativeSceneDialogFrame.Checked=true;scriptDoubleClick.Checked=true;hideScriptStart.Checked=true;scriptShortcut.Shortcut="ALT+R";SaveScriptSettings();SaveRefreshPreferences();foreach(Action resetAction in resetStorage)resetAction(); };
+            javaEditorAssist.Checked=true;javaCompletionFontSize.Value=FeatureSettingsStore.DefaultJavaFontSize;nativeSceneDialogFrame.Checked=true;scriptDoubleClick.Checked=true;hideScriptStart.Checked=true;scriptShortcut.Shortcut="ALT+R";SaveScriptSettings();SaveRefreshPreferences();foreach(Action resetAction in resetStorage)resetAction(); };
         sidebar.Controls.Add(reset,0,8);
     }
 
@@ -188,10 +208,11 @@ internal sealed partial class EnhancementForm {
     }
     private TableLayoutPanel SettingsCard(string name) {
         var card = VerticalStack(); card.Name = name; card.BackColor = Color.White;
-        card.Padding = new Padding(22, 20, 22, 20); card.Margin = new Padding(0, 0, 0, 16); return card;
+        ModernPaint.MakeCard(card);
+        card.Padding = new Padding(22, 18, 22, 15); card.Margin = new Padding(0, 0, 0, 14); return card;
     }
     private void AddSectionHeading(TableLayoutPanel card, string title, string subtitle) {
-        var heading = VerticalStack(); heading.Margin = new Padding(0, 0, 0, 16);
+        var heading = VerticalStack(); heading.Margin = new Padding(0, 0, 0, 10);
         AddAutoRow(heading, SettingsLabel(title, 12, true, Navy));
         if (!String.IsNullOrEmpty(subtitle)) {
             var description = SettingsLabel(subtitle, 9, false, Muted);
@@ -200,7 +221,7 @@ internal sealed partial class EnhancementForm {
         AddAutoRow(card, heading);
     }
     private Control SettingsDivider() {
-        return new Panel { Height = 1, BackColor = Color.FromArgb(232, 237, 242), Margin = new Padding(0, 4, 0, 4) };
+        return new Panel { Height = 1, BackColor = Color.FromArgb(232, 236, 241), Margin = new Padding(0, 4, 0, 4) };
     }
     private TableLayoutPanel ButtonRow(params Button[] buttons) {
         var row = new TableLayoutPanel { Name = "settingsButtonRow", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -332,31 +353,18 @@ internal sealed partial class EnhancementForm {
 
     private void BuildCodeSettings() {
         var stack=SettingsStack(codePage);
-        var typesCard=SettingsCard("codeCustomTypesCard");
-        AddSectionHeading(typesCard,"自定义 Java 类型","在 Class 文件夹按 Alt+Insert 新建类型，双击类型打开完整源码编辑窗口。");
-        bool enabled=false;
-        try{enabled=settingsStore.Features.LoadCustomJavaTypes();}catch(IOException){enabled=false;}catch(UnauthorizedAccessException){enabled=false;}
-        customJavaTypes=new SettingToggle {Name="customJavaTypes",Checked=enabled,AccessibleName="自定义 Java 类型",Anchor=AnchorStyles.Right};
-        customJavaTypes.CheckedChanged+=delegate {
-            if(restoringCustomJavaTypes)return;
-            try{settingsStore.Features.SaveCustomJavaTypes(customJavaTypes.Checked);}
-            catch(Exception error){restoringCustomJavaTypes=true;customJavaTypes.Checked=!customJavaTypes.Checked;restoringCustomJavaTypes=false;
-                ShowMessage("自定义类型设置未保存，已恢复原设置："+error.Message,MessageBoxIcon.Warning);}
-        };
-        AddAutoRow(typesCard,SettingRow("启用自定义 Java 类型","默认关闭。切换后立即生效，已打开窗口中的草稿仍可保存。",customJavaTypes));
-        AddAutoRow(stack,typesCard);
         var editorCard=SettingsCard("featureJavaEditorCard");
-        AddSectionHeading(editorCard,"Java 辅助编码","统一控制编辑快捷键、代码提示与补全、模板与后缀、导包与重构、Ctrl+滚轮缩放及 Ctrl+B 代码区全屏。");
+        AddSectionHeading(editorCard,"辅助编码","统一控制代码编辑、补全、模板、导包、重构、自定义类型及 Bean / Model 双向生成。");
         bool assist=true;
         try{assist=settingsStore.Features.LoadJavaEditorAssist();}catch(IOException){assist=false;}catch(UnauthorizedAccessException){assist=false;}
-        javaEditorAssist=new SettingToggle {Name="javaEditorAssist",Checked=assist,AccessibleName="Java 辅助编码",Anchor=AnchorStyles.Right};
+        javaEditorAssist=new SettingToggle {Name="javaEditorAssist",Checked=assist,AccessibleName="辅助编码",Anchor=AnchorStyles.Right};
         javaEditorAssist.CheckedChanged+=delegate {
             if(restoringJavaEditorAssist)return;
             try{settingsStore.Features.SaveJavaEditorAssist(javaEditorAssist.Checked);}
             catch(Exception error){restoringJavaEditorAssist=true;javaEditorAssist.Checked=!javaEditorAssist.Checked;restoringJavaEditorAssist=false;
                 ShowMessage("编码辅助设置未保存，已恢复原设置："+error.Message,MessageBoxIcon.Warning);}
         };
-        AddAutoRow(editorCard,SettingRow("启用 Java 辅助编码","默认开启；切换实时生效，通常约 250 毫秒，无需重开脚本。关闭后收起辅助窗口并恢复原生按键、字号和布局，保留草稿与撤销。",javaEditorAssist));
+        AddAutoRow(editorCard,SettingRow("启用辅助编码","默认开启，切换后约 250 毫秒生效。关闭后仍可保存源码草稿，Bean / Model 创建窗口暂停并保留输入。",javaEditorAssist));
         AddAutoRow(editorCard,SettingsDivider());
         int lookupSize=FeatureSettingsStore.DefaultJavaFontSize;
         try{lookupSize=settingsStore.Features.LoadJavaCompletionFontSize();}catch(IOException){}catch(UnauthorizedAccessException){}
@@ -400,7 +408,7 @@ internal sealed partial class EnhancementForm {
 
     private Control SettingRow(string title, string description, Control value) {
         var row = new TableLayoutPanel { Name = value.Name + "SettingRow", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 2, RowCount = 1, Margin = new Padding(0), Padding = new Padding(0, 13, 0, 13) };
+            ColumnCount = 2, RowCount = 1, Margin = new Padding(0), Padding = new Padding(0, 10, 0, 10) };
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var text = VerticalStack(); text.Dock = DockStyle.Top; text.Margin = new Padding(0, 0, 28, 0);
@@ -412,15 +420,21 @@ internal sealed partial class EnhancementForm {
     }
 
     private Button MakeButton(string text,bool primary,int width) {
-        var b=new Button { Text=text,Width=width,Height=36,FlatStyle=FlatStyle.Flat,BackColor=primary?Purple:Color.White,ForeColor=primary?Color.White:Navy,Cursor=Cursors.Hand,Margin=new Padding(0,0,10,0),UseVisualStyleBackColor=false };
-        b.FlatAppearance.BorderColor=primary?Purple:Color.FromArgb(207,216,224);b.FlatAppearance.MouseOverBackColor=primary?Color.FromArgb(133,53,196):Color.FromArgb(245,238,252);return b;
+        return new ModernButton { Primary=primary,Text=text,Width=width,Height=36,ForeColor=primary?Color.White:Navy,Margin=new Padding(0,0,10,0) };
     }
-    private void StyleNavigation(Button button,bool selected){button.BackColor=selected?Purple:Navy;button.ForeColor=Color.White;button.FlatAppearance.MouseOverBackColor=selected?Color.FromArgb(133,53,196):Color.FromArgb(22,65,82);}
     private TableLayoutPanel MakeCard(string title,string name,out Label value,out Label detail) {
         var card=new TableLayoutPanel { Dock=DockStyle.Fill,BackColor=Color.White,ColumnCount=1,RowCount=3,Padding=new Padding(16,15,12,12),Margin=new Padding(0,0,12,0) };
+        ModernPaint.MakeCard(card);
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));card.RowStyles.Add(new RowStyle(SizeType.Absolute,25));card.RowStyles.Add(new RowStyle(SizeType.Absolute,40));card.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         card.Controls.Add(new Label { Text=title,ForeColor=Muted,AutoSize=true },0,0);
         value=new Label { Name=name,Text="待检查",Font=new Font(Font.FontFamily,17,FontStyle.Bold),ForeColor=Muted,Dock=DockStyle.Fill,AutoEllipsis=true };
+        var accent=value;
+        card.Paint+=delegate(object s,PaintEventArgs e){
+            var g=e.Graphics;var st=g.Save();
+            try{g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;float k=g.DpiX/96F;
+                using(var p=ModernPaint.Round(new RectangleF(6*k,16*k,3*k,Math.Max(4,card.Height-32*k)),1.5F*k))using(var b=new SolidBrush(accent.ForeColor))g.FillPath(b,p);
+            }finally{g.Restore(st);}};
+        value.ForeColorChanged+=delegate{card.Invalidate();};
         detail=new Label { Text="",ForeColor=Muted,Dock=DockStyle.Fill,AutoEllipsis=true };card.Controls.Add(value,0,1);card.Controls.Add(detail,0,2);return card;
     }
 

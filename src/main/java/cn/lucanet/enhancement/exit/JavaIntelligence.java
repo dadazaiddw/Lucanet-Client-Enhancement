@@ -62,6 +62,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                 lastCompanions=new LinkedHashMap<>(companions);
             }
             if (operation.equals("index")) { index(); return Collections.emptyList(); }
+            if(operation.equals("collectionImports"))return collectionImports(input);
             String text = (String) input.getOrDefault("text", "");
             int caret = Math.max(0,Math.min(text.length(), (Integer) input.getOrDefault("caret", text.length())));
             String[] embedded = embed(input, text);
@@ -117,6 +118,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
             while (end < text.length() && Character.isJavaIdentifierPart(text.charAt(end))) end++;
             boolean quickFix = operation.equals("quickFix");
             boolean imports = operation.equals("import") || quickFix;
+            boolean collectionTypes=Boolean.TRUE.equals(input.get("collectionTypes"));
             String prefix = text.substring(start, imports ? end : caret);
             boolean member = start > 0 && text.charAt(start - 1) == '.';
             String lexicalPrefix=mask(text.substring(0,start));
@@ -143,7 +145,7 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                 if(operation.equals("override"))return actions.overrides();
                 fixes=actions.fixes(errors);
             }
-            if (!imports) {
+            if (!imports&&!collectionTypes) {
                 String suffix = methodReference||end < text.length() && text.charAt(end) == '(' ? "" : "()";
                 String source = embedded[0].substring(0, base + start) + MARK + suffix + embedded[0].substring(base + end);
                 Analysis analysis = analyze(source, true);
@@ -185,18 +187,18 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
                     }
                 }
             }
-            if ((!member&&!methodReference||constructor) && !prefix.isEmpty()) {
+            if ((collectionTypes||!member&&!methodReference||constructor) && !prefix.isEmpty()) {
                 if (!indexed) index();
                 int count = 0;
                 Analysis types = attributed!=null?attributed:analyze(embedded[0], true);
                 List<String> qualifiedNames=new ArrayList<>();
                 if(imports)qualifiedNames.addAll(classes.getOrDefault(prefix,Collections.emptySortedSet()));
                 else for(Map.Entry<String,SortedSet<String>> entry:classes.entrySet())
-                    if(matches(entry.getKey(),prefix))qualifiedNames.addAll(entry.getValue());
+                    if(collectionTypes?entry.getKey().startsWith(prefix):matches(entry.getKey(),prefix))qualifiedNames.addAll(entry.getValue());
                 qualifiedNames.removeIf(name->imports&&!simpleName(name).equals(prefix));
                 if(!constructorQualifier.isEmpty())qualifiedNames.removeIf(name->!name.equals(constructorQualifier+simpleName(name)));
                 for(String name:customNames)
-                    if(imports?simpleName(name).equals(prefix):matches(simpleName(name),prefix))qualifiedNames.add(name);
+                    if(imports?simpleName(name).equals(prefix):collectionTypes?simpleName(name).startsWith(prefix):matches(simpleName(name),prefix))qualifiedNames.add(name);
                 qualifiedNames.sort(Comparator.comparingInt((String q)->matchRank(simpleName(q),prefix)).thenComparingInt(q->classRank(q,types.unit))
                         .thenComparing(q->simpleName(q),String.CASE_INSENSITIVE_ORDER).thenComparing(q->q));
                 String currentPackage=types.unit.getPackageName()==null?"":types.unit.getPackageName().toString();
@@ -699,6 +701,34 @@ public final class JavaIntelligence implements Function<Map<String,Object>,List<
         if(qualified.startsWith("javax."))return 25;
         if(qualified.startsWith("lucanet.api.")||qualified.startsWith("ln.source.api."))return 28;
         return 45;
+    }
+    private List<Map<String,String>> collectionImports(Map<String,Object> input)throws IOException {
+        Analysis a=analyze((String)input.get("source"),true);
+        List<Map<String,String>> result=new ArrayList<>();
+        for(Object item:(Collection<?>)input.get("typeNames")){
+            String name=(String)item;
+            if(resolveType(a,name)!=null)continue;
+            index();
+            Set<String> candidates=new TreeSet<>(classes.getOrDefault(name,Collections.emptySortedSet()));
+            candidates.addAll(customNames);
+            int best=Integer.MAX_VALUE;
+            List<String> matches=new ArrayList<>();
+            for(String qualified:candidates){
+                if(!simpleName(qualified).equals(name))continue;
+                int rank=classRank(qualified,a.unit);
+                if(rank>best)continue;
+                try{
+                    TypeElement type=a.elements.getTypeElement(qualified);
+                    if(type==null||!publicType(type))continue;
+                }catch(RuntimeException|LinkageError unavailable){continue;}
+                if(rank<best){matches.clear();best=rank;}
+                matches.add(qualified);
+            }
+            if(matches.isEmpty())return List.of(Map.of("problem","找不到泛型 "+name+"，请检查类名和脚本依赖"));
+            if(matches.size()>1)return List.of(Map.of("problem","泛型 "+name+" 有多个同名类，请先导入所需的类"));
+            result.add(Map.of("import",matches.get(0)));
+        }
+        return result;
     }
     private TypeElement resolveType(Analysis a,String name) {
         name=name.replaceAll("<.*>","").trim();

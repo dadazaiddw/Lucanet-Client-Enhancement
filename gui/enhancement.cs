@@ -34,9 +34,9 @@ internal static class Program {
 
 internal sealed partial class EnhancementForm : Form {
     private static readonly Color Navy = Color.FromArgb(0, 43, 61);
-    private static readonly Color Purple = Color.FromArgb(149, 71, 211);
+    private static readonly Color Purple = ModernPaint.Purple;
     private static readonly Color Ink = Color.FromArgb(21, 43, 57);
-    private static readonly Color Muted = Color.FromArgb(103, 120, 132);
+    private static readonly Color Muted = Color.FromArgb(86, 105, 121);
     private static readonly Color Green = Color.FromArgb(24, 120, 94);
     private static readonly Color Amber = Color.FromArgb(162, 102, 22);
     private readonly IEnhancementService service;
@@ -77,7 +77,7 @@ internal sealed partial class EnhancementForm : Form {
         Icon = ClientIcon.Load();
         ClientSize = new Size(1080, 720); MinimumSize = new Size(1000, 620);
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(246, 248, 250); ForeColor = Ink;
+        BackColor = Color.FromArgb(243, 245, 248); ForeColor = Ink;
         Font = new Font("Microsoft YaHei UI", 9F);
         BuildView(); ResumeLayout(true);
         Shown += async delegate {

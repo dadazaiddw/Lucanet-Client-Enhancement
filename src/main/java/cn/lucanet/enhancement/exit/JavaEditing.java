@@ -12,11 +12,12 @@ final class JavaEditing {
         if(name.isEmpty()||KEYWORDS.contains(name)||!Character.isJavaIdentifierStart(name.codePointAt(0)))return false;
         return name.codePoints().allMatch(Character::isJavaIdentifierPart);
     }
-    static void atomic(JTextComponent text,Runnable edit) {
+    static <Failure extends Exception> void atomic(JTextComponent text,Edit<Failure> edit) throws Failure {
         boolean grouped=false;
         try{JavaEditorContext.call(text,"beginAtomicEdit");grouped=true;}catch(Throwable ignored){}
         try{edit.run();}finally{if(grouped)try{JavaEditorContext.call(text,"endAtomicEdit");}catch(Throwable ignored){}}
     }
+    interface Edit<Failure extends Exception> {void run() throws Failure;}
     static void replace(JTextComponent text,int start,int end,String value) {
         text.select(start,end);text.replaceSelection(value);
     }
@@ -32,11 +33,17 @@ final class JavaEditing {
         return end<text.length()&&text.charAt(end)=='\n'?end+1:end;
     }
     private static String newline(String text){int first=text.indexOf('\n');return first>0&&text.charAt(first-1)=='\r'?"\r\n":"\n";}
-    private static String separator(String text,int end){int next=afterSeparator(text,end);return next>end?text.substring(end,next):newline(text);}
+    static String separator(String text,int end){int next=afterSeparator(text,end);return next>end?text.substring(end,next):newline(text);}
     static int[] lines(JTextComponent editor) {
         String text=editor.getText();int start=editor.getSelectionStart(),end=editor.getSelectionEnd();
         if(end>start && end>0 && text.charAt(end-1)=='\n')end--;
         return new int[]{lineStart(text,start),lineEnd(text,end)};
+    }
+    static boolean hasUpperCase(String selected) {
+        return selected.codePoints().anyMatch(code -> Character.isUpperCase(code) || Character.isTitleCase(code));
+    }
+    static String convertCase(String selected, boolean lowerCase) {
+        return lowerCase ? selected.toLowerCase(Locale.ROOT) : selected.toUpperCase(Locale.ROOT);
     }
     static void duplicate(JTextComponent editor) {
         String text=editor.getText();int start=editor.getSelectionStart(),end=editor.getSelectionEnd();
@@ -78,10 +85,84 @@ final class JavaEditing {
         if(selected.startsWith("/*")&&selected.endsWith("*/"))replace(editor,start,end,selected.substring(2,selected.length()-2));
         else if(!selected.contains("*/")){replace(editor,start,end,"/*"+selected+"*/");editor.select(start+2,start+2+selected.length());}
     }
+    static final class Change {
+        final int start,end,caret;
+        final String value;
+        Change(int start,int end,String value){this(start,end,value,value.length());}
+        Change(int start,int end,String value,int caret){
+            this.start=start;this.end=end;this.value=value;this.caret=caret;
+        }
+        void apply(JTextComponent editor){
+            replaceLiteral(editor,start,end,value);
+            editor.setCaretPosition(Math.min(start+caret,editor.getDocument().getLength()));
+        }
+    }
     static void newLine(JTextComponent editor) {
-        String text=editor.getText();int end=lineEnd(text,editor.getCaretPosition());int start=lineStart(text,end);
-        String line=text.substring(start,end);String indent=line.substring(0,line.length()-line.stripLeading().length());
-        if(line.stripTrailing().endsWith("{"))indent+="    ";replace(editor,end,end,separator(text,end)+indent);
+        String source=editor.getText();
+        int end=lineEnd(source,editor.getCaretPosition());
+        lineBreak(source,mask(source),end,end).apply(editor);
+    }
+    static boolean enter(JTextComponent editor){
+        String source=editor.getText();
+        int start=editor.getSelectionStart(),end=editor.getSelectionEnd();
+        int state=literalState(source,start);
+        if(state>1||state==1&&end<lineEnd(source,end))return false;
+        lineBreak(source,mask(source),start,end).apply(editor);
+        return true;
+    }
+    private static String margin(String source,int at){
+        int start=lineStart(source,at),stop=start;
+        while(stop<at&&(source.charAt(stop)==' '||source.charAt(stop)=='\t'))stop++;
+        return source.substring(start,stop);
+    }
+    private static int enclosingOpen(String code,int before){
+        int depth=0;
+        for(int index=before-1;index>=0;index--){
+            char token=code.charAt(index);
+            if(")}]".indexOf(token)>=0)depth++;
+            else if("({[".indexOf(token)>=0){
+                if(depth==0)return index;
+                depth--;
+            }
+        }
+        return -1;
+    }
+    static Change lineBreak(String source,String code,int start,int end){
+        int first=lineStart(source,start),last=lineEnd(source,end);
+        String newline=separator(source,last),indent=margin(source,start);
+        int left=start,right=end;
+        while(left>first&&(source.charAt(left-1)==' '||source.charAt(left-1)=='\t'))left--;
+        while(right<last&&(source.charAt(right)==' '||source.charAt(right)=='\t'))right++;
+        if(start==end&&left==first&&right<last)return new Change(start,end,newline+indent);
+        int token=left;
+        while(token>first&&Character.isWhitespace(code.charAt(token-1)))token--;
+        char previous=token>first?code.charAt(token-1):0;
+        char next=right<last?code.charAt(right):0;
+        if("({[".indexOf(previous)>=0){
+            String inside=newline+indent+"\t";
+            if(token==left&&closing(previous)==next){
+                return new Change(left,right,inside+newline+indent,inside.length());
+            }
+            return new Change(start,right,inside);
+        }
+        if(previous==':'&&token==left){
+            String label=code.substring(first,token-1).strip();
+            if(label.equals("default")||label.startsWith("case "))return new Change(start,right,newline+indent+"\t");
+        }
+        if(")}]".indexOf(next)>=0){
+            int open=enclosingOpen(code,start);
+            if(open>=0&&closing(code.charAt(open))==next)indent=margin(source,open);
+        }else if(")}]".indexOf(previous)>=0&&token-1==first+indent.length()){
+            int open=enclosingOpen(code,token-1);
+            if(open>=0&&closing(code.charAt(open))==previous)indent=margin(source,open);
+        }else{
+            int open=enclosingOpen(code,start);
+            if(open>=0){
+                String outer=margin(source,open);
+                if(indent.equals(outer)||indent.equals(outer+" ")||indent.length()<outer.length())indent=outer+"\t";
+            }else if(indent.equals(" "))indent="\t";
+        }
+        return new Change(start,right,newline+indent);
     }
     static void join(JTextComponent editor) {
         String text=editor.getText();int end=lineEnd(text,editor.getCaretPosition());if(end==text.length())return;
@@ -110,8 +191,7 @@ final class JavaEditing {
         replace(editor,start,end,value.replace("|",""));editor.setCaretPosition(start+cursor);return true;
     }
     static boolean codeAt(String text,int at) {
-        // A sentinel is left visible only when the caret is outside a literal/comment.
-        return mask(text.substring(0,at)+"\u0001").charAt(at)=='\u0001';
+        return at>=0&&at<=text.length()&&literalState(text,at)==0;
     }
     /** Only typed delimiters use this path; paste and programmatic document changes stay literal. */
     static void typePair(JTextComponent editor,char typed){
@@ -173,21 +253,6 @@ final class JavaEditing {
         if(closing(opener)==0||closing(opener)!=text.charAt(at)||!codeAt(text,at-1))return false;
         if(opener=='"'&&(at>=2&&text.charAt(at-2)=='"'||at+1<text.length()&&text.charAt(at+1)=='"'))return false;
         replace(editor,at-1,at+1,"");return true;
-    }
-    static boolean enterPair(JTextComponent editor){
-        if(editor.getSelectionStart()!=editor.getSelectionEnd())return false;
-        String text=editor.getText();int at=editor.getCaretPosition(),left=at,right=at;
-        if(!codeAt(text,at))return false;
-        while(left>0&&(text.charAt(left-1)==' '||text.charAt(left-1)=='\t'))left--;
-        while(right<text.length()&&(text.charAt(right)==' '||text.charAt(right)=='\t'))right++;
-        if(left==0||right==text.length()||text.charAt(left-1)!='{'||text.charAt(right)!='}')return false;
-        String line=text.substring(lineStart(text,left-1),left-1),indent=line.substring(0,line.length()-line.stripLeading().length());
-        String lineBreak = separator(text, lineEnd(text, right));
-        String inside = lineBreak + indent + "\t";
-        String block = inside + lineBreak + indent;
-        replaceLiteral(editor,left,right,block);
-        editor.setCaretPosition(left + inside.length());
-        return true;
     }
 
     static final class CallInsertion {
@@ -279,9 +344,13 @@ final class JavaEditing {
     }
     /** One lexical pass for batch edits; avoids rescanning every line prefix. */
     static boolean[] codePositions(String text){
+        return codePositions(text,false);
+    }
+    static boolean[] codePositions(String text,boolean includeLineCommentEnds){
         boolean[] code=new boolean[text.length()+1];int state=0;
         for(int i=0;i<text.length();i++){
-            code[i]=state==0;char c=text.charAt(i),n=i+1<text.length()?text.charAt(i+1):0;
+            char c=text.charAt(i),n=i+1<text.length()?text.charAt(i+1):0;
+            code[i]=state==0||includeLineCommentEnds&&state==1&&(c=='\n'||c=='\r'&&n=='\n');
             if(state==0){if(c=='/'&&(n=='/'||n=='*')){state=n=='/'?1:2;i++;}else if(c=='"'&&text.startsWith("\"\"\"",i)){state=5;i+=2;}else if(c=='"'||c=='\'')state=c=='"'?3:4;}
             else if(state==1&&c=='\n')state=0;
             else if(state==2&&c=='*'&&n=='/'){state=0;i++;}
@@ -289,7 +358,7 @@ final class JavaEditing {
             else if(state==5&&text.startsWith("\"\"\"",i)){state=0;i+=2;}
             else if(state==3&&c=='"'||state==4&&c=='\'')state=0;
         }
-        code[text.length()]=state==0;return code;
+        code[text.length()]=state==0||includeLineCommentEnds&&state==1;return code;
     }
     /** Indentation only: never rewrites tokens, literals, text blocks or line endings. */
     static void indent(JTextComponent editor) {

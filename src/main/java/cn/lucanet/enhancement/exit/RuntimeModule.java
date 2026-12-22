@@ -20,6 +20,7 @@ public final class RuntimeModule implements AgentModule {
             case "augmentConfiguration": return NativeBridge.augmentConfiguration((String) args[0]);
             case "suppressTemporaryFileDialog": return NativeBridge.suppressTemporaryFileDialog((Class<?>) args[0]);
             case "openLinkInNewWindow": return LinkNavigation.open((Class<?>) args[0], (String) args[1]);
+            case "openDesktopLink": return LinkNavigation.openDesktop((java.net.URI) args[0]);
             default: throw new IllegalArgumentException("Unsupported operation: " + operation);
         }
     }

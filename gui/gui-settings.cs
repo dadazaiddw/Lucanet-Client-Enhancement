@@ -80,16 +80,6 @@ internal sealed partial class FeatureSettingsStore {
     internal void SaveNativeSceneDialogFrame(bool enabled) {
         SaveValues(new System.Collections.Generic.Dictionary<string,string>{{"nativeSceneDialogFrame",enabled ? "true" : "false"}});
     }
-    internal bool LoadCustomJavaTypes() {
-        if(File.Exists(path))foreach(string source in File.ReadAllLines(path,Encoding.UTF8)) {
-            string line=source.Trim();
-            if(line.StartsWith("customJavaTypes=",StringComparison.Ordinal))return line.Substring("customJavaTypes=".Length).Trim().Equals("true",StringComparison.OrdinalIgnoreCase);
-        }
-        return false;
-    }
-    internal void SaveCustomJavaTypes(bool enabled) {
-        SaveValues(new System.Collections.Generic.Dictionary<string,string>{{"customJavaTypes",enabled ? "true" : "false"}});
-    }
     internal bool LoadJavaEditorAssist() {
         if(File.Exists(path))foreach(string source in File.ReadAllLines(path,Encoding.UTF8)) {
             string line=source.Trim();

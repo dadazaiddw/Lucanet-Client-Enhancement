@@ -16,6 +16,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
     static final String HANDLER="cn.lucanet.enhancement.customJavaTypes.v1";
     private static final String SECTION="com.lucanet.common.dom.base.section.DOMExplorerDetailSection";
     private static final String[] KINDS={"Class","Interface","Record","Enum","Annotation","Exception","Abstract Class"};
+    private static volatile boolean enabled=FeatureSettings.javaEditorAssist();
     private final BooleanSupplier current;
     private final Map<Object,Editor> editors=new IdentityHashMap<>();
     private final ExecutorService validation=Executors.newSingleThreadExecutor(task->{Thread thread=new Thread(task,"client-enhancement-type-validation");thread.setDaemon(true);thread.setContextClassLoader(null);return thread;});
@@ -25,6 +26,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
     private IntConsumer chooserFont;
     private int fontSize=FeatureSettings.javaCompletionFontSize();
     private static final List<Image> WINDOW_ICONS=loadIcons();
+    static boolean isEnabled(){return enabled;}
 
     static void ensureInstalled(BooleanSupplier current) {
         EventQueue.invokeLater(()->{
@@ -39,7 +41,11 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
         this.current=current;KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(this);
         lifetime=new javax.swing.Timer(250,e->{
             if(!current.getAsBoolean()){close();return;}
-            boolean enabled=FeatureSettings.customJavaTypes();
+            boolean nextEnabled=FeatureSettings.javaEditorAssist();
+            if(enabled!=nextEnabled) {
+                enabled=nextEnabled;
+                BeanModelMenu.updateAvailability(enabled);
+            }
             if(!enabled&&chooser!=null)chooser.dispose();
             int nextFont=FeatureSettings.javaCompletionFontSize();
             if(nextFont!=fontSize){
@@ -51,7 +57,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
         });lifetime.start();
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if(closed||event.getID()!=KeyEvent.KEY_PRESSED||event.getKeyCode()!=KeyEvent.VK_INSERT||event.getModifiersEx()!=InputEvent.ALT_DOWN_MASK||!FeatureSettings.customJavaTypes())return false;
+        if(closed||event.getID()!=KeyEvent.KEY_PRESSED||event.getKeyCode()!=KeyEvent.VK_INSERT||event.getModifiersEx()!=InputEvent.ALT_DOWN_MASK||!enabled)return false;
         Component focus=event.getComponent();if(focus instanceof JTextComponent)return false;
         Object section=findSection(focus);if(section==null)return false;
         try {
@@ -59,7 +65,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
         }catch(Throwable failure){error(focus,failure);return true;}
     }
     boolean createFromSelection(Object section)throws Throwable {
-        if(closed||!FeatureSettings.customJavaTypes()||!usable(section))return false;
+        if(closed||!enabled||!usable(section))return false;
         Object node=CustomJavaModel.call(section,"getSelectedDOMNode");
         if(!CustomJavaModel.isFolder(node))return false;choose(section,node);return true;
     }
@@ -68,7 +74,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
         return null;
     }
     @Override public boolean test(Object controller,Object event) {
-        if(closed||!FeatureSettings.customJavaTypes()||!EventQueue.isDispatchThread())return false;
+        if(closed||!enabled||!EventQueue.isDispatchThread())return false;
         try {
             if(!Integer.valueOf(4).equals(CustomJavaModel.call(event,"getType")))return false;
             Object section=CustomJavaModel.declared(controller,"getDOMSection");
@@ -103,7 +109,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
         JLabel message=new JLabel("Enter 创建 · ↑↓ 选择类型 · Esc 取消");message.setForeground(new Color(100,107,121));body.add(message,BorderLayout.SOUTH);
         Runnable create=()->{
             try {
-                if(!FeatureSettings.customJavaTypes()||!usable(section)){dialog.dispose();return;}
+                if(!enabled||!usable(section)){dialog.dispose();return;}
                 if(root!=CustomJavaModel.call(section,"getCurrentDOMRoot")||root!=CustomJavaModel.call(parent,"getDOMRootNode"))throw new IllegalStateException("目标脚本或 Class 文件夹已变更，请重新打开创建窗口。");
                 String value=name.getText().trim();if(!validName(value))throw new IllegalArgumentException("请输入有效的 Java 类型名称，不含包名或 .java 后缀。");
                 CustomJavaModel.checkName(parent,null,value);
@@ -211,7 +217,7 @@ final class CustomJavaTypes implements KeyEventDispatcher,BiPredicate<Object,Obj
             int height=Math.min(available.height,Math.max(420,(int)Math.round(available.height*0.70)));
             frame.setMinimumSize(new Dimension(Math.min(640,available.width),Math.min(420,available.height)));
             frame.setBounds(available.x+(available.width-width)/2,available.y+(available.height-height)/2,width,height);
-            updateFont();updateAvailability(FeatureSettings.customJavaTypes());
+            updateFont();updateAvailability(enabled);
         }
         private void updateFont(){
             setFonts(frame.getContentPane(),fontSize);

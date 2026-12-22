@@ -1,0 +1,11 @@
+SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1
+
+Java Native Access (JNA) is licensed under the GNU Lesser General Public
+License, version 2.1 or later, or (from version 4.0 onward) the Apache License,
+version 2.0. This project uses JNA under the Apache License, version 2.0.
+
+The Apache License, Version 2.0, is included in IDEA-ICONS-LICENSE.txt.
+
+JNA 5.11.0 is provided by the Lucanet installation at
+.resource/jna-5.11.0.jar. Its upstream license notice is embedded in the
+delivered agent JAR as META-INF/JNA-UPSTREAM-LICENSE.txt.

@@ -19,6 +19,22 @@ public final class CustomJavaSource implements BiFunction<String,Map<String,List
     private static final Set<Modifier> METHOD_MODIFIERS=Set.of(Modifier.SYNCHRONIZED,Modifier.STRICTFP);
 
     @Override public Map<String,String> apply(String source,Map<String,List<Map<String,String>>> parts) {
+        return parse(source,parts,null,false);
+    }
+
+    public static List<Map<String,String>> instanceFields(String source) {
+        List<Map<String,String>> fields=new ArrayList<>();
+        parse(source,null,fields,false);
+        return fields;
+    }
+
+    public static List<Map<String,String>> beanMembers(String source) {
+        List<Map<String,String>> members=new ArrayList<>();
+        parse(source,null,members,true);
+        return members;
+    }
+
+    private static Map<String,String> parse(String source,Map<String,List<Map<String,String>>> parts,List<Map<String,String>> fields,boolean describeClass) {
         JavaCompiler compiler=ToolProvider.getSystemJavaCompiler();
         if(compiler==null)throw new IllegalStateException("当前 Lucanet JDK 未提供 Java 编译器");
         DiagnosticCollector<JavaFileObject> diagnostics=new DiagnosticCollector<>();
@@ -38,6 +54,21 @@ public final class CustomJavaSource implements BiFunction<String,Map<String,List
             }
             if(primary==null)throw new IllegalArgumentException("请定义一个类、接口、枚举、注解或 Record。");
             if(publicTypes>1)throw new IllegalArgumentException("一个 Class 节点只能包含一个 public 顶层类型。");
+            if(describeClass) {
+                describeBean(unit,primary,source,Trees.instance(task).getSourcePositions(),fields);
+                return Map.of();
+            }
+            if(fields!=null) {
+                // Include instance fields even when inheritance prevents native projection.
+                if(primary.getKind()==Tree.Kind.CLASS||primary.getKind().name().equals("RECORD")) {
+                    for(Tree member:primary.getMembers())if(member instanceof VariableTree) {
+                        VariableTree field=(VariableTree)member;
+                        if(!field.getModifiers().getFlags().contains(Modifier.STATIC))
+                            fields.add(Map.of("name",field.getName().toString(),"type",field.getType().toString()));
+                    }
+                }
+                return Map.of();
+            }
             String name=primary.getSimpleName().toString();
             String pkg=unit.getPackageName()==null?"":unit.getPackageName().toString();
             Map<String,String> result=new LinkedHashMap<>();
@@ -138,6 +169,54 @@ public final class CustomJavaSource implements BiFunction<String,Map<String,List
         return null;
     }
 
+    // Keep offsets in the original source so editing a field never requires printing the whole class.
+    private static void describeBean(CompilationUnitTree unit,ClassTree type,String source,SourcePositions positions,
+            List<Map<String,String>> members) {
+        if(type.getKind()!=Tree.Kind.CLASS)throw new IllegalArgumentException("请选择 Class 类型进行修改。");
+        int start=(int)positions.getStartPosition(unit,type);
+        int end=(int)positions.getEndPosition(unit,type)-1;
+        members.add(Map.of("kind","class","name",type.getSimpleName().toString(),"start",String.valueOf(start),"end",String.valueOf(end)));
+        for(Tree member:type.getMembers()) {
+            Map<String,String> data=new HashMap<>();
+            data.put("start",String.valueOf(positions.getStartPosition(unit,member)));
+            data.put("end",String.valueOf(positions.getEndPosition(unit,member)));
+            if(member instanceof VariableTree) {
+                VariableTree field=(VariableTree)member;
+                data.put("kind","field");
+                data.put("name",field.getName().toString());
+                data.put("type",field.getType().toString());
+                data.put("visibility",visibility(field.getModifiers().getFlags()).toLowerCase(Locale.ROOT).replace('_',' '));
+                data.put("prefix",declarationPrefix(field.getModifiers(),FIELD_MODIFIERS));
+                ExpressionTree initializer=field.getInitializer();
+                if(initializer!=null) {
+                    data.put("value",slice(source,positions,unit,initializer));
+                    if(initializer.getKind()==Tree.Kind.STRING_LITERAL)
+                        data.put("stringValue",(String)((LiteralTree)initializer).getValue());
+                }
+            }else if(member instanceof MethodTree) {
+                MethodTree method=(MethodTree)member;
+                StringJoiner names=new StringJoiner(","),types=new StringJoiner(",");
+                for(VariableTree parameter:method.getParameters()) {
+                    names.add(parameter.getName().toString());
+                    types.add(parameter.getType().toString());
+                }
+                data.put("kind","method");
+                data.put("key",method.getName()+"("+types+")");
+                if(method.getReturnType()!=null)data.put("returnType",method.getReturnType().toString());
+                ModifiersTree modifiers=method.getModifiers();
+                if(modifiers.getFlags().equals(Set.of(Modifier.PUBLIC))&&modifiers.getAnnotations().isEmpty()
+                        &&method.getThrows().isEmpty()&&method.getTypeParameters().isEmpty()&&method.getReceiverParameter()==null
+                        &&method.getParameters().stream().allMatch(p->p.toString().equals(p.getType()+" "+p.getName())))
+                    data.put("plainPublic","true");
+                data.put("args",names.toString());
+                data.put("syntax",method.toString());
+                data.put("body",method.getBody()==null?"":method.getBody().toString());
+                data.put("normalized",method.getBody()==null?"":method.getBody().toString().replaceAll("\\s+",""));
+            }else continue;
+            members.add(data);
+        }
+    }
+
     private static Map<String,String> fieldPart(VariableTree field,CompilationUnitTree unit,String source,SourcePositions positions) {
         ModifiersTree modifiers=field.getModifiers();
         String prefix=declarationPrefix(modifiers,FIELD_MODIFIERS);
@@ -149,14 +228,14 @@ public final class CustomJavaSource implements BiFunction<String,Map<String,List
         String fieldType=prefix+field.getType();
         ExpressionTree value=field.getInitializer();
         if(value!=null) {
-            // The native renderer quotes values when the type is exactly String or char.
-            if(fieldType.equals("String")&&value.getKind()==Tree.Kind.STRING_LITERAL)fieldType="java.lang.String";
-            if(fieldType.equals("String"))return null;
+            String expression=slice(source,positions,unit,value);
+            // Keep native String parts in expression mode for callers that edit raw values.
+            if(fieldType.equals("String"))fieldType="java.lang.String";
             if(fieldType.equals("char")) {
                 if(value.getKind()!=Tree.Kind.CHAR_LITERAL)return null;
                 String literal=value.toString();
                 part.put("value",literal.substring(1,literal.length()-1));
-            }else part.put("value",slice(source,positions,unit,value));
+            }else part.put("value",expression);
         }
         part.put("type",fieldType);
         return part;

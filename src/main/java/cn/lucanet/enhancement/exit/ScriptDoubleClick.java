@@ -81,8 +81,9 @@ final class ScriptDoubleClick implements BiPredicate<Object,Object>, Consumer<Ob
             Object clicked=identity(loader,read(loader,CELL,cell,"getNode"));
             if(clicked==null)return false;
             Object delegate=read(loader,NODE,clicked,"getDelegateClass");
-            boolean scriptNode="com.lucanet.summa.database.model.script.ScriptNode".equals(delegate);
-            boolean hierarchyElement=HIERARCHY_ELEMENT.equals(delegate);
+            String delegateName=delegate instanceof Class<?>?((Class<?>)delegate).getName():String.valueOf(delegate);
+            boolean scriptNode=delegateName.equals("com.lucanet.summa.database.model.script.ScriptNode")||delegateName.endsWith(".ScriptNode");
+            boolean hierarchyElement=delegateName.equals(HIERARCHY_ELEMENT)||delegateName.endsWith(".ScriptHierarchyElement");
             Object oid=read(loader,NODE,clicked,"getObjectID");
             Object container=read(loader,UI,explorerContext,"getUiContainer");
             // 覆盖首次打开及运行中热更新的面板；注册表是弱引用，不保留已关闭的窗口。
@@ -106,7 +107,7 @@ final class ScriptDoubleClick implements BiPredicate<Object,Object>, Consumer<Ob
                     // 自定义栏实际返回 ScriptHierarchyElement。该类型不能单独证明是脚本：
                     // 必须同时是脚本详情模型，且模型已加载的节点就是本次双击的节点。
                     Object model=uiGetter(panel,"getDPSectionModel");
-                    if(!instanceOf(loader,SCRIPT_MODEL,model))continue;
+                    if(!isScriptModel(loader,model))continue;
                     Object loaded=identity(loader,loadedModelNode(model));
                     if(loaded==null || !oid.equals(read(loader,NODE,loaded,"getObjectID")))continue;
                 }
@@ -130,11 +131,17 @@ final class ScriptDoubleClick implements BiPredicate<Object,Object>, Consumer<Ob
         }
     }
     private Object loadedModelNode(Object model)throws ReflectiveOperationException {
+        Object node=publicGetter(model,"getNode");
+        if(node!=null)return node;
         for(Class<?> type=model.getClass();type!=null;type=type.getSuperclass()){
-            if(!type.getName().equals("com.lucanet.sarah.client.view.DefaultDPSectionModel"))continue;
-            Field node=type.getDeclaredField("node");openForUiRead(type);node.setAccessible(true);return node.get(model);
+            try{
+                Field field=type.getDeclaredField("node");openForUiRead(type);field.setAccessible(true);return field.get(model);
+            }catch(NoSuchFieldException absent){}
         }
-        throw new NoSuchFieldException("DefaultDPSectionModel.node");
+        throw new NoSuchFieldException("ScriptDPSectionModel node");
+    }
+    private boolean isScriptModel(ClassLoader loader,Object model){
+        return instanceOf(loader,SCRIPT_MODEL,model)||model!=null&&model.getClass().getSimpleName().equals("ScriptDPSectionModel");
     }
     private Object uiGetter(Object target,String name)throws ReflectiveOperationException {
         for(Class<?> type=target.getClass();type!=null;type=type.getSuperclass()) {
@@ -147,12 +154,24 @@ final class ScriptDoubleClick implements BiPredicate<Object,Object>, Consumer<Ob
     private Object identity(ClassLoader loader,Object value)throws ReflectiveOperationException {
         if(value==null)return null;
         Class<?> identity=Class.forName(NODE,false,loader);
-        if(identity.isInstance(value))return value;
-        // 自定义报表/财务工作区用多维节点包装脚本。仅解包已核实的只读视图接口，
-        // 不按脚本名称猜测，不把当前 ValueHolder 的其他维度后代当作脚本。
-        if(instanceOf(loader,MULTI,value))value=read(loader,MULTI,value,"getViewNode");
-        for(String type:DIM_NODES)if(instanceOf(loader,type,value)){value=read(loader,type,value,"getIdentifiableView");break;}
-        return identity.isInstance(value)?value:null;
+        Object current=value;
+        for(int depth=0;depth<4;depth++){
+            if(identity.isInstance(current))return current;
+            Object unwrapped=publicGetter(current,"getViewNode");
+            if(unwrapped==null||unwrapped==current)unwrapped=publicGetter(current,"getIdentifiableView");
+            if(unwrapped==null||unwrapped==current)return null;
+            current=unwrapped;
+        }
+        return identity.isInstance(current)?current:null;
+    }
+    private Object publicGetter(Object target,String name)throws ReflectiveOperationException {
+        if(target==null)return null;
+        Method getter;
+        try{getter=target.getClass().getMethod(name);}catch(NoSuchMethodException absent){return null;}
+        Class<?> owner=getter.getDeclaringClass();Module module=owner.getModule();Module consumer=getClass().getModule();
+        if(module.isNamed()&&!module.isExported(owner.getPackageName(),consumer))instrumentation.redefineModule(module,Collections.emptySet(),
+                Map.of(owner.getPackageName(),Set.of(consumer)),Collections.emptyMap(),Collections.emptySet(),Collections.emptyMap());
+        return getter.invoke(target);
     }
     private boolean instanceOf(ClassLoader loader,String type,Object value) {
         if(value==null)return false;

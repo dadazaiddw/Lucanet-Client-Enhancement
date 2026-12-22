@@ -11,6 +11,7 @@ import javax.swing.text.*;
 
 /** Windows command layer. Semantic commands are dispatched to the background compiler. */
 final class JavaEditorCommands implements AutoCloseable {
+    private static final String TOGGLE_CASE = "control shift U";
     private final JTextComponent text;private final BiConsumer<String,Runnable> bind;private final Consumer<Consumer<JTextComponent>> edit;
     private final BiConsumer<String,Boolean> request;private final Consumer<String> hint;
     private final Map<String,Runnable> actions=new LinkedHashMap<>();private final Deque<int[]> selections=new ArrayDeque<>();
@@ -26,6 +27,7 @@ final class JavaEditorCommands implements AutoCloseable {
     private void command(String key,String title,Runnable run){Runnable active=()->{if(!closed)run.run();};bind.accept(key,active);actions.put(title+"   "+key.replace("control","Ctrl").replace("shift","Shift").replace("alt","Alt"),active);}
     void install(){
         command("control W","扩大选区",this::expand);command("control shift W","缩小选区",()->{if(!selections.isEmpty()){int[] r=selections.pop();text.select(r[0],r[1]);}});
+        command(TOGGLE_CASE,"切换选区大小写",this::toggleCase);
         command("control shift ENTER","完成语句",()->edit.accept(JavaEditorCommands::completeStatement));
         command("control alt L","格式化",()->{
             if(JavaCodeFormatter.hasUnicodeEscapes(text.getText()))hint.accept("代码含 Unicode 转义，已保留原文；当前格式化暂不处理此类源码");
@@ -122,7 +124,40 @@ final class JavaEditorCommands implements AutoCloseable {
         request.accept("ide:"+operation,true);
     }
     void changed(){lastEdit=text.getCaretPosition();selections.clear();}
-    boolean escape(){boolean handled=multiple!=null||!highlights.isEmpty();if(multiple!=null){multiple.close();multiple=null;}for(Object tag:highlights)text.getHighlighter().removeHighlight(tag);highlights.clear();return handled;}
+    boolean escape(){boolean handled=multiple!=null&&multiple.active()||!highlights.isEmpty();if(multiple!=null){multiple.close();multiple=null;}for(Object tag:highlights)text.getHighlighter().removeHighlight(tag);highlights.clear();return handled;}
+    boolean hasCarets(){return multiple!=null&&multiple.hasCarets();}
+    private JavaMultiSelection caretSession(){
+        if(!hasCarets()){
+            escape();
+            multiple=new JavaMultiSelection(text);
+        }
+        return multiple;
+    }
+    void toggleCaret(int at){if(at>=0&&at<=text.getDocument().getLength())caretSession().toggleCaret(at);}
+    void selectColumn(Point anchor,Point dot){caretSession().selectColumn(anchor,dot);}
+    void caretMoved(){if(hasCarets())multiple.caretMoved();}
+    boolean handleCarets(KeyStroke stroke){
+        return hasCarets() && !stroke.equals(KeyStroke.getKeyStroke(TOGGLE_CASE)) && multiple.key(stroke);
+    }
+    private void toggleCase(){
+        if (hasCarets()) {
+            multiple.toggleCase();
+            return;
+        }
+        String selected = text.getSelectedText();
+        if (selected == null) return;
+        String converted = JavaEditing.convertCase(selected, JavaEditing.hasUpperCase(selected));
+        if (converted.equals(selected)) return;
+        edit.accept(editor -> {
+            boolean backwards = editor.getCaretPosition() == editor.getSelectionStart();
+            JavaEditing.replaceLiteral(editor, editor.getSelectionStart(), editor.getSelectionEnd(), converted);
+            int end = editor.getSelectionEnd();
+            int start = end - converted.length();
+            if (start < 0) return;
+            editor.setCaretPosition(backwards ? end : start);
+            editor.moveCaretPosition(backwards ? start : end);
+        });
+    }
     @Override public void close(){if(closed)return;closed=true;escape();for(JDialog dialog:new ArrayList<>(dialogs))dialog.dispose();dialogs.clear();KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(shiftKeys);}
     // Modal dialogs run a nested EDT loop, so live settings can close them before the caller resumes.
     private Object dialog(JOptionPane pane,String title){

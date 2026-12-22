@@ -54,10 +54,6 @@ final class FeatureSettings {
         try { return Boolean.parseBoolean(load().getProperty("javaEditorAssist", "true").trim()); }
         catch (Exception failure) { return false; }
     }
-    static boolean customJavaTypes() {
-        try { return Boolean.parseBoolean(load().getProperty("customJavaTypes", "false").trim()); }
-        catch(Exception unavailable){return false;}
-    }
     static final int DEFAULT_JAVA_FONT_SIZE=20;
     static int javaCompletionFontSize() {
         try { int value=Integer.parseInt(load().getProperty("javaCompletionFontSize","").trim());return value>=12&&value<=30?value:DEFAULT_JAVA_FONT_SIZE; }

@@ -85,3 +85,12 @@
 .DS_Store
 Thumbs.db
 desktop.ini
+
+!/src/test/
+!/src/test/java/
+/src/test/java/**
+!/src/test/java/cn/
+!/src/test/java/cn/lucanet/
+!/src/test/java/cn/lucanet/enhancement/
+!/src/test/java/cn/lucanet/enhancement/exit/
+!/src/test/java/cn/lucanet/enhancement/exit/JavaCollectionTemplateTest.java

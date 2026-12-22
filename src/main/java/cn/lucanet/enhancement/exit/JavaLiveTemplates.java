@@ -46,9 +46,13 @@ final class JavaLiveTemplates {
         put("pattern","if (${value:value} instanceof ${type:String} ${name:text}) {\n    $END$\n}");
     }
     private static void put(String keys,String body){for(String key:keys.split(" "))TEMPLATES.put(key,body);}
-    static String key(JTextComponent text){String source=text.getText();int end=text.getCaretPosition(),start=end;while(start>0&&Character.isJavaIdentifierPart(source.charAt(start-1)))start--;return source.substring(start,end);}
+    static String key(JTextComponent text){return key(text.getText(),text.getCaretPosition());}
+    static String key(String source,int end){int start=end;while(start>0&&Character.isJavaIdentifierPart(source.charAt(start-1)))start--;return source.substring(start,end);}
     static boolean eligible(String source,int start,String key){
-        if(!JavaEditing.codeAt(source,start)||start>0&&source.charAt(start-1)=='.')return false;
+        return eligible(source,start,key,JavaEditing.codeAt(source,start));
+    }
+    static boolean eligible(String source,int start,String key,boolean code){
+        if(!code||start>0&&source.charAt(start-1)=='.')return false;
         String masked=JavaEditing.mask(source.substring(0,start));
         Deque<Integer> blocks=new ArrayDeque<>();for(int i=0;i<masked.length();i++){if(masked.charAt(i)=='{')blocks.push(i);else if(masked.charAt(i)=='}'&&!blocks.isEmpty())blocks.pop();}
         boolean member=false;

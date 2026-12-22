@@ -38,7 +38,7 @@ foreach ($entry in $entries) {
         $cursor = Split-Path -Parent $cursor
     }
 }
-# 独立许可证文件不重复打包；交付 JAR 必须继续内嵌所使用的 ASM 许可证。
+# 依赖和许可证随 JAR 交付，避免同版本残缺构建通过打包检查。
 $agentArchive = [IO.Compression.ZipFile]::OpenRead($agent)
 try {
     $licenseEntry = $agentArchive.GetEntry('META-INF/ASM-LICENSE.txt')
@@ -53,7 +53,13 @@ try {
         throw "Agent JAR version differs from GUI/project $projectVersion. Run build.ps1 before packaging."
     }
     if ($mainManifest -notmatch '(?im)^Premain-Class: cn\.lucanet\.enhancement\.exit\.ExitAgent\r?$') { throw 'Agent JAR entry point is invalid.' }
-    foreach ($className in @('cn/lucanet/enhancement/exit/ExitAgent.class', 'cn/lucanet/enhancement/exit/RuntimeModule.class', 'cn/lucanet/enhancement/internal/asm/ClassReader.class')) {
+    foreach ($resource in @('META-INF/JNA-LICENSE.txt', 'META-INF/IDEA-ICONS-LICENSE.txt', 'META-INF/IDEA-ICONS-NOTICE.txt',
+            'com/sun/jna/win32-x86/jnidispatch.dll', 'com/sun/jna/win32-x86-64/jnidispatch.dll', 'com/sun/jna/win32-aarch64/jnidispatch.dll')) {
+        $entry = $agentArchive.GetEntry($resource)
+        if ($null -eq $entry -or $entry.Length -eq 0) { throw "Agent JAR is missing runtime resource: $resource" }
+    }
+    foreach ($className in @('cn/lucanet/enhancement/exit/ExitAgent.class', 'cn/lucanet/enhancement/exit/RuntimeModule.class',
+            'cn/lucanet/enhancement/internal/asm/ClassReader.class', 'cn/lucanet/enhancement/exit/WindowsJavaCompletionHook.class', 'com/sun/jna/Native.class')) {
         $classEntry = $agentArchive.GetEntry($className)
         if ($null -eq $classEntry -or $classEntry.Length -lt 4) { throw "Agent JAR is missing runtime class: $className" }
         $classStream = $classEntry.Open()

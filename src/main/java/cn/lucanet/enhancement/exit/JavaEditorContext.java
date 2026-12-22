@@ -45,8 +45,11 @@ final class JavaEditorContext {
         part=root==null?null:field(root,PACKAGE+"Part");
     }
     Map<String,Object> request(JTextComponent text,String operation) throws Throwable {
+        return request(text,operation,text.getText());
+    }
+    Map<String,Object> request(JTextComponent text,String operation,String content) throws Throwable {
         Map<String,Object> result=new HashMap<>();
-        result.put("operation",operation);result.put("text",text.getText());result.put("caret",text.getCaretPosition());
+        result.put("operation",operation);result.put("text",content);result.put("caret",text.getCaretPosition());
         result.put("source",unit!=null?text.getText():code==null?"":call(code,"getSourceCode"));
         if(unit!=null)result.put("compilationUnit",true);
         else if(code!=null&&context!=null&&Set.of("complete","smart","postfix","expandTemplate").contains(operation)&&Boolean.TRUE.equals(call(editor,"isUsable")))result.put("nativeImports",true);
@@ -54,10 +57,11 @@ final class JavaEditorContext {
         if(part!=null)try{result.put("partBody",call(part,"getBody"));}catch(NoSuchMethodException notMethod){}
         String signature=partSignature();if(!signature.isEmpty())result.put("partSignature",signature);
         if(operation.equals("ide:extractMethod")&&sourceEditor!=null&&isLocalMethod())result.put("nativeMethod",true);
-        Object script=script();
-        result.put("sources",relatedSources(script,unit==null?null:unit.get("owner")));
+        Object script=script();Object current=unit==null?null:unit.get("owner");
+        // Unsaved edits, removed classes and library changes must show up on the next request.
+        result.put("sources",relatedSources(script,current));
+        addClasspath(result,script,script==null?text.getClass():script.getClass());
         if(operation.equals("organize"))result.putAll(importState());
-        addClasspath(result,script==null?text.getClass():script.getClass(),script);
         return result;
     }
     String partSignature()throws Throwable {
@@ -77,7 +81,7 @@ final class JavaEditorContext {
         return owner==null?null:call(owner,"getScript");
     }
 
-    private static void addClasspath(Map<String,Object> request,Class<?> editorType,Object script) {
+    private static void addClasspath(Map<String,Object> result,Object script,Class<?> editorType) {
         List<File> libraries=additionalLibraries(script);
         StringJoiner paths=new StringJoiner(File.pathSeparator);
         String base=BASE_CLASSPATH.get(editorType);
@@ -88,8 +92,8 @@ final class JavaEditorContext {
             paths.add(file.getAbsolutePath());
             revision.add(List.of(file.getAbsolutePath(),file.lastModified(),file.length()));
         }
-        request.put("classpath",paths.toString());
-        request.put("libraryRevision",revision);
+        result.put("classpath",paths.toString());
+        result.put("libraryRevision",revision);
     }
 
     private static List<File> additionalLibraries(Object script) {
@@ -171,14 +175,17 @@ final class JavaEditorContext {
         }
         // Flush through the normal source listener before a model event refreshes the current editor.
         if(sourceEditor!=null)call(sourceEditor,"commitChanges");
-        ClassLoader loader=code.getClass().getClassLoader();
-        Class<?> editability=Class.forName(PACKAGE+"Part$Editability",false,loader);
-        Object editable=MethodHandles.lookup().unreflectGetter(editability.getField("EDITABLE")).invoke();
-        Class<?> type=Class.forName(PACKAGE+"ImportPart",false,loader);
-        Object added=MethodHandles.lookup().unreflectConstructor(type.getConstructor(editability,String.class)).invoke(editable,qualified);
-        try{call(folder,"addChild",added,context);}catch(NoSuchMethodException legacy){call(folder,"addPart",added,context);}
+        Object added=newImport(qualified);
+        addImport(folder,added,context);
         List<Object> after=new ArrayList<>();collectImports(folder,after);
         return after.stream().anyMatch(entry->entry==added)?simple:qualified;
+    }
+    Object newImport(String qualified)throws Throwable {
+        ClassLoader loader=code.getClass().getClassLoader();
+        return CustomJavaModel.create(loader,PACKAGE+"ImportPart",CustomJavaParts.constant(loader,"Part$Editability","EDITABLE"),qualified);
+    }
+    static void addImport(Object folder,Object part,Object context)throws Throwable {
+        try{call(folder,"addChild",part,context);}catch(NoSuchMethodException legacy){call(folder,"addPart",part,context);}
     }
     private boolean loadable(String name){try{Class.forName(name,false,code.getClass().getClassLoader());return true;}catch(ClassNotFoundException absent){return false;}catch(LinkageError unresolved){return true;}}
     void sortImports() throws Throwable {
@@ -194,12 +201,7 @@ final class JavaEditorContext {
         for(Object item:current)names.add(String.valueOf(call(item,"getName")));
         if(!names.equals(expected))return; // A user/model edit during analysis supersedes this plan.
         if(sourceEditor!=null)call(sourceEditor,"commitChanges");
-        for(String name:requested)if(!names.contains(name)) {
-            ClassLoader loader=code.getClass().getClassLoader();Class<?> editability=Class.forName(PACKAGE+"Part$Editability",false,loader);
-            Object editable=MethodHandles.lookup().unreflectGetter(editability.getField("EDITABLE")).invoke();
-            Object added=MethodHandles.lookup().unreflectConstructor(Class.forName(PACKAGE+"ImportPart",false,loader).getConstructor(editability,String.class)).invoke(editable,name);
-            try{call(folder,"addChild",added,context);}catch(NoSuchMethodException legacy){call(folder,"addPart",added,context);}
-        }
+        for(String name:requested)if(!names.contains(name))addImport(folder,newImport(name),context);
         // Verify additions before removing redundant nodes. Preserve hidden/native imports.
         List<Object> after=new ArrayList<>();collectImports(folder,after);Set<String> added=new HashSet<>();for(Object item:after)added.add(String.valueOf(call(item,"getName")));
         if(!added.containsAll(requested))return;
@@ -223,7 +225,7 @@ final class JavaEditorContext {
         sorted.sort(Comparator.comparing(names::get));
         if(!sorted.equals(existing))try{call(folder,"sortChildren",sorted,context);}catch(NoSuchMethodException legacy){declared(folder,"a",sorted,context);}
     }
-    private Object importFolder() throws Throwable {return partFolder(code,"IMPORT","ImportPart");}
+    Object importFolder() throws Throwable {return partFolder(code,"IMPORT","ImportPart");}
     static Object partFolder(Object code,String kind,String partClass) throws Throwable {
         for(Field f:code.getClass().getDeclaredFields()) {
             if(!isFolder(f.getType()))continue;

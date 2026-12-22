@@ -20,4 +20,8 @@ public final class LiveBridge {
         try { return Boolean.TRUE.equals(current.invoke("openLinkInNewWindow", new Object[]{type, uri})); }
         catch (RuntimeException | LinkageError failure) { EnhancementLog.error("LINK_BRIDGE_FAILED", failure); return false; }
     }
+    public static boolean openDesktopLink(java.net.URI uri) {
+        try { return Boolean.TRUE.equals(current.invoke("openDesktopLink", new Object[]{uri})); }
+        catch (RuntimeException | LinkageError failure) { EnhancementLog.error("DESKTOP_LINK_BRIDGE_FAILED", failure); return false; }
+    }
 }

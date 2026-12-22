@@ -264,6 +264,13 @@ final class CustomJavaParts {
             source.append("\npublic class ").append(name).append(" {\n");
             for (Map<String,String> field : parts.get("fields")) {
                 String type = field.get("type"), value = field.get("value");
+                if("java.lang.String".equals(type)) {
+                    if(value==null)type="String";
+                    else {
+                        String contents=stringContents(value);
+                        if(contents!=null&&!contents.isEmpty()){type="String";value=contents;}
+                    }
+                }
                 source.append("    ").append(modifiers(field)).append(type).append(' ').append(field.get("name"));
                 if (value != null) {
                     source.append(" = ");
@@ -282,6 +289,16 @@ final class CustomJavaParts {
                 source.append("\n    }\n");
             }
             return source.append("}\n").toString();
+        }
+
+        private static String stringContents(String value) {
+            if(value.length()<2||value.charAt(0)!='"')return null;
+            for(int i=1;i<value.length();i++) {
+                char character=value.charAt(i);
+                if(character=='\\')i++;
+                else if(character=='"')return i==value.length()-1?value.substring(1,i):null;
+            }
+            return null;
         }
 
         String outline() {

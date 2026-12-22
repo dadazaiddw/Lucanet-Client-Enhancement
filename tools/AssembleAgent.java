@@ -23,6 +23,7 @@ public final class AssembleAgent {
         };
         try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(Path.of(args[2])), manifest);
              ZipFile asm = new ZipFile(args[1]);
+             ZipFile jna = new ZipFile(args[6]);
              var files = Files.walk(classes)) {
             for (Path path : files.filter(p -> p.startsWith(classes.resolve("cn")) && p.toString().endsWith(".class")).toArray(Path[]::new)) {
                 add(out, classes.relativize(path).toString().replace('\\','/'), Files.readAllBytes(path), remapper);
@@ -31,6 +32,15 @@ public final class AssembleAgent {
                 if (entry.getName().startsWith("org/objectweb/asm/") && entry.getName().endsWith(".class")) {
                     add(out, remapper.map(entry.getName().substring(0, entry.getName().length()-6))+".class",
                             asm.getInputStream(entry).readAllBytes(), remapper);
+                }
+            }
+            for (ZipEntry entry : java.util.Collections.list(jna.entries())) {
+                String name=entry.getName();
+                if(!entry.isDirectory()&&(name.startsWith("com/sun/jna/")||name.equals("META-INF/LICENSE"))) {
+                    String target=name.equals("META-INF/LICENSE")?"META-INF/JNA-UPSTREAM-LICENSE.txt":name;
+                    out.putNextEntry(new JarEntry(target));
+                    jna.getInputStream(entry).transferTo(out);
+                    out.closeEntry();
                 }
             }
             try(var licenses=Files.list(Path.of(args[3]).getParent())) {

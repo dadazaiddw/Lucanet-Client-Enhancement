@@ -6,7 +6,8 @@ import java.util.regex.*;
 /** Postfix text construction, called only after javac has checked the receiver type. */
 final class JavaPostfixTemplates {
     static final Set<String> KEYS=Set.of("new","sout","soutv","serr","souf","var","field","return","if","else","not","null","notnull","nn","reqnonnull","for","iter","fori","forr","while","switch","try","twr","throw","assert","synchronized","par","cast","castvar","opt","stream","toList","toSet","format","lambda");
-    static boolean hasSuffix(String text){if(text.endsWith(".!"))return true;int at=text.length();while(at>0&&Character.isJavaIdentifierPart(text.charAt(at-1)))at--;return at>0&&text.charAt(at-1)=='.'&&KEYS.contains(text.substring(at));}
+    static boolean hasSuffix(String text){return hasSuffix(text,text.length());}
+    static boolean hasSuffix(String text,int end){if(end>=2&&text.charAt(end-2)=='.'&&text.charAt(end-1)=='!')return true;int at=end;while(at>0&&Character.isJavaIdentifierPart(text.charAt(at-1)))at--;return at>0&&text.charAt(at-1)=='.'&&KEYS.contains(text.substring(at,end));}
     private static final Pattern SLOT = Pattern.compile("\\$\\{(expr|label|loop)}");
     static void add(Map<String,String[]> out,String type,String element,String indent,boolean statement,boolean reference,boolean iterable,boolean collection,boolean resource,boolean throwable,String declaration,Set<String> occupied){
         String e="${expr}";

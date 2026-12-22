@@ -25,6 +25,7 @@ final class CustomJavaModel {
     private static final String PARTS_REVISION="partsRevision";
     private static final String NATIVE_ISSUE="nativeIssue";
     private static final String SYNCED="synced";
+    static final String BEAN_STRUCTURE="beanStructure";
     private static final String PARSER_PACKAGE="cn.lucanet.enhancement.exit.";
     private static final String PARSER="cn.lucanet.enhancement.exit.CustomJavaSource";
     private static final Map<String,Definition> legacyDefinitions=Collections.synchronizedMap(new WeakHashMap<>());
@@ -68,6 +69,23 @@ final class CustomJavaModel {
         return SYNCED.equals(attributes(node).getOrDefault(ATTRIBUTE,Map.of()).get(PARTS_STATUS));
     }
 
+    static boolean useNativeStructure(Map<String,String> data) {
+        if(!SYNCED.equals(data.get(PARTS_STATUS)))return false;
+        if(Boolean.parseBoolean(data.get(BEAN_STRUCTURE)))return true;
+        // Early v1.10.0 Beans have no marker. Recognize the generator's two-space layout,
+        // native header, private fields and first constructor or Builder factory.
+        String name=data.get("name"),source=data.get("source");
+        if(name==null||source==null||!source.contains("import ln.source.api.ScriptUtil;"))return false;
+        int at=source.indexOf("public class "+name+" {\n");
+        if(at<0)return false;
+        int first=source.indexOf("\n\n  public ",at);
+        if(first<0)return false;
+        String members=source.substring(source.indexOf('\n',at)+1,first+1);
+        if(!members.lines().allMatch(line->line.startsWith("  private ")&&line.endsWith(";")&&!line.contains("=")))return false;
+        return source.startsWith("\n\n  public "+name+"(",first)
+                ||source.startsWith("\n\n  public static "+name+" builder() {\n    return new "+name+"();",first);
+    }
+
     @SuppressWarnings("unchecked")
     static Map<String,String> parse(String source,Map<String,List<Map<String,String>>> parts)throws Exception {
         try(URLClassLoader loader=parserLoader()) {
@@ -76,6 +94,20 @@ final class CustomJavaModel {
                     (BiFunction<String,Map<String,List<Map<String,String>>>,Map<String,String>>)loader
                         .loadClass(PARSER).getConstructor().newInstance();
             return parser.apply(source,parts);
+        }
+    }
+
+    static List<Map<String,String>> instanceFields(Object node)throws Throwable {
+        Version version=version(node);
+        version.checkReadback();
+        return members(version.source(),"instanceFields");
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<Map<String,String>> members(String source,String operation)throws Throwable {
+        try(URLClassLoader loader=parserLoader()) {
+            Method parser=loader.loadClass(PARSER).getMethod(operation,String.class);
+            return (List<Map<String,String>>)MethodHandles.lookup().unreflect(parser).invoke(source);
         }
     }
 
@@ -184,6 +216,10 @@ final class CustomJavaModel {
         }
 
         boolean hasStoredSource() { return data.containsKey("source"); }
+
+        boolean matchesProjection(Map<String,List<Map<String,String>>> parts) {
+            return current.matchesProjection(current.name,parts);
+        }
 
         private boolean usesNativeSource() {
             return !hasStoredSource()||nativeChanged&&SYNCED.equals(data.get(PARTS_STATUS));
@@ -338,9 +374,21 @@ final class CustomJavaModel {
         if(node!=current&&isClass(node)&&name.equals(call(node,"getJavaClassName")))throw new IllegalArgumentException("Class 中已存在类型："+name);
         for(Object child:(List<?>)call(node,"getChildren"))checkNameTree(child,current,name,visited);
     }
+    static void setLabels(Object root,Map<String,Map<String,String>> data,String name)throws Throwable {
+        Map<String,String> labels=data.computeIfAbsent("label",ignored->new LinkedHashMap<>());
+        for(Object language:(List<?>)call(root,"getAvailableLanguages"))labels.put(String.valueOf(call(language,"getID")),name);
+        Object selected=call(root,"getSelectedLanguage");
+        if(selected!=null)labels.put(String.valueOf(call(selected,"getID")),name);
+    }
+
     /** All edits use native setters/notifications, preserving node identity and the normal save flow. */
     static Object save(Object node,Object parent,Object context,String source,Map<String,String> descriptor,
             Map<String,List<Map<String,String>>> parts)throws Throwable {
+        return save(node,parent,context,source,descriptor,parts,false);
+    }
+
+    static Object save(Object node,Object parent,Object context,String source,Map<String,String> descriptor,
+            Map<String,List<Map<String,String>>> parts,boolean requireNative)throws Throwable {
         String name=descriptor.get("name");checkName(parent,node,name);
         boolean fresh=node==null;
         if(fresh)node=create(parent.getClass().getClassLoader(),CLASS);
@@ -350,7 +398,9 @@ final class CustomJavaModel {
         CustomJavaParts.Snapshot current=CustomJavaParts.snapshot(code);
         if(wasSynced)new Version(previous,current,changedIfStored(previous,current)).checkReadback();
         CustomJavaParts nativeParts=CustomJavaParts.prepare(code,parts,descriptor.get(NATIVE_ISSUE),wasSynced,current,descriptor.get(CustomJavaSource.SIMPLE_REFERENCES));
+        if(requireNative&&nativeParts.issue!=null)throw new IllegalArgumentException(nativeParts.issue);
         Map<String,String> data=new LinkedHashMap<>(descriptor);
+        if(Boolean.parseBoolean(previous.get(BEAN_STRUCTURE))||useNativeStructure(previous))data.put(BEAN_STRUCTURE,"true");
         String formatted=data.remove(CustomJavaSource.FORMATTED_SOURCE);
         data.put("source",formatted==null?source:formatted);
         data.put(PARTS_STATUS,nativeParts.issue==null?SYNCED:"client");
@@ -358,9 +408,7 @@ final class CustomJavaModel {
         after.put(ATTRIBUTE,data);
         String oldName=(String)call(code,"getJavaClassName"),oldIdentifier=(String)call(node,"getIdentifier");
         if(fresh||!oldName.equals(name)) {
-            Object root=call(parent,"getDOMRootNode");Map<String,String> labels=after.computeIfAbsent("label",ignored->new LinkedHashMap<>());
-            for(Object language:(List<?>)call(root,"getAvailableLanguages"))labels.put(String.valueOf(call(language,"getID")),name);
-            Object selected=call(root,"getSelectedLanguage");if(selected!=null)labels.put(String.valueOf(call(selected,"getID")),name);
+            setLabels(call(parent,"getDOMRootNode"),after,name);
         }
         try {
             call(code,"setJavaClassName",name,null,false);
@@ -380,7 +428,7 @@ final class CustomJavaModel {
         }catch(Throwable failure) {
             nativeParts.restore(failure);
             try {
-                if(fresh&&call(node,"getParent")==parent)call(parent,"removeChild",context,node);
+                if(fresh&&call(node,"getParent")==parent)call(node,"kill",context);
                 call(node,"setAttributeMap",null,before);call(code,"setJavaClassName",oldName,null,false);call(node,"setIdentifier",null,oldIdentifier);
                 if(!fresh)call(code,"contentChanged",context);
             }catch(Throwable rollback){failure.addSuppressed(rollback);}

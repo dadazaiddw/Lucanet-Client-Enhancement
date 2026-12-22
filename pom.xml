@@ -5,7 +5,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>cn.lucanet.enhancement</groupId>
   <artifactId>client-enhancement</artifactId>
-  <version>1.0.7</version>
+  <version>1.10.1</version>
   <properties>
     <maven.compiler.release>11</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -13,6 +13,9 @@
   <dependencies>
     <dependency>
       <groupId>org.ow2.asm</groupId><artifactId>asm</artifactId><version>9.7</version>
+    </dependency>
+    <dependency>
+      <groupId>net.java.dev.jna</groupId><artifactId>jna</artifactId><version>5.11.0</version>
     </dependency>
   </dependencies>
   <build>
